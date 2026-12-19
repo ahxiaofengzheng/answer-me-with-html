@@ -4,6 +4,8 @@
 // remarks: [{ panel, quote, kind, note }], where quote is the start of the marked block and kind is a key of ui.kinds.
 // Comment and remark text is quoted line by line, so text the reader typed cannot pass as part of the structure.
 // rtl: the page reads right to left, so the arrow before each answer points left, the way the text runs.
+import { formatCommentReplyLines } from './comment-quote.js';
+
 export function replyText({ title, decisions, comments, remarks = [], ui, rtl = false }) {
   const arrow = rtl ? '←' : '→';
   const out = [`# Re: ${title}`];
@@ -23,7 +25,7 @@ export function replyText({ title, decisions, comments, remarks = [], ui, rtl = 
   const quoted = (text) => (text.trim() ? text.trim().split('\n').map((l) => `  > ${l}`) : []);
   if (written.length) {
     out.push('', `## ${ui.comments}`);
-    for (const c of written) out.push(`- **${c.panel} · ${c.title}**`, ...quoted(c.text));
+    for (const c of written) out.push(`- **${c.panel} · ${c.title}**`, ...formatCommentReplyLines(c.text));
   }
   if (remarks.length) {
     out.push('', `## ${ui.remarks}`);

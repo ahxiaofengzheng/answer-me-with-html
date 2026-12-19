@@ -249,9 +249,9 @@ test('replyText: comments are quoted line by line; empty comments are left out',
   ].join('\n'));
 });
 
-test('reply: every language labels direct send actions and MCP hints', () => {
+test('reply: every language labels direct send actions, quote controls, and MCP hints', () => {
   for (const { id, ui: labels } of LANGUAGES) {
-    for (const key of ['send', 'sendAll', 'sending', 'sent', 'allSent', 'sendFailed', 'hintMcp']) {
+    for (const key of ['send', 'sendAll', 'sending', 'sent', 'allSent', 'sendFailed', 'hintMcp', 'quote', 'removeQuote']) {
       assert.equal(typeof labels.reply[key], 'string', `${id} reply.${key}`);
       assert.ok(labels.reply[key].trim().length > 0, `${id} reply.${key} non-empty`);
     }
@@ -315,10 +315,12 @@ test('computePending: tracks touched asks, untouched asks once per batch, and pe
   assert.equal(remarkSignature(r1), 'question\0why?');
 });
 
-test('runtime: page script embeds pending helpers, MCP bridge, per-panel send actions, and remark ids', () => {
+test('runtime: page script embeds pending helpers, quote helpers, MCP bridge, per-panel send actions, and remark ids', () => {
   assert.ok(RUNTIME_JS.includes('function computePending('));
   assert.ok(RUNTIME_JS.includes('function markSentState('));
+  assert.ok(RUNTIME_JS.includes('function parseCommentSegments('));
   assert.ok(!/^export /m.test(RUNTIME_JS));
+  assert.ok(!/^import \{/m.test(RUNTIME_JS));
   assert.match(RUNTIME_JS, /__amMcp/);
   assert.match(RUNTIME_JS, /am-comment-actions/);
   assert.match(RUNTIME_JS, /am-btn--send-one/);

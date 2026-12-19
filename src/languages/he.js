@@ -40,6 +40,7 @@ export default {
       raw: 'הצגת הטקסט שיועתק', preview: 'תצוגה מקדימה',
       send: 'שליחה', sendAll: 'שליחת הכל', sending: 'שולח…', sent: 'נשלח ✓', allSent: 'הכל נשלח ✓', sendFailed: 'השליחה נכשלה',
       hintMcp: 'שלחו ישירות לשיחה עם הסוכן, או העתיקו כ-Markdown.',
+      quote: 'ציטוט', removeQuote: 'הסרת ציטוט',
       count: { answered: 'נענו: {n}', comments: 'הערות: {n}', remarks: 'סימונים: {n}' },
     },
     closeAfter: { closing: 'הלשונית תיסגר בעוד {n} שניות', keep: 'להשאיר פתוחה', closeFailed: 'התגובה הועתקה. אפשר לסגור את הלשונית.' },

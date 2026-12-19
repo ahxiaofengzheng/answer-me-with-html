@@ -36,8 +36,15 @@ export function replyViewHtml(text) {
       }
       if ((m = line.match(/^ {3}([←→]) (.*)$/))) return `<div class="am-rv-a" dir="${dir}">${m[1]} ${inline(m[2])}</div>`;
       if ((m = line.match(/^- (.*)$/))) return `<div class="am-rv-c" dir="${dir}">${inline(m[1])}</div>`;
-      // A comment line is shown exactly as the reader typed it.
-      if ((m = line.match(/^ {2}> ?(.*)$/))) return `<div class="am-rv-quote" dir="${dirOf(m[1])}">${escHtml(m[1]) || '&nbsp;'}</div>`;
+      // A comment line is shown exactly as the reader typed it; a quoted snippet shows its accent quote badge.
+      if ((m = line.match(/^ {2}> ?(.*)$/))) {
+        const body = m[1];
+        if (body.startsWith('\u275D ')) {
+          const q = body.slice(2);
+          return `<div class="am-rv-quote" dir="${dirOf(q)}"><span class="am-rv-qmark" aria-hidden="true">\u275D</span> <bdi dir="${dirOf(q)}">${escHtml(q)}</bdi></div>`;
+        }
+        return `<div class="am-rv-quote" dir="${dirOf(body)}">${escHtml(body) || '&nbsp;'}</div>`;
+      }
       return `<div dir="${dir}">${inline(line)}</div>`;
     })
     .join('');

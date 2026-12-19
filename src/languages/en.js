@@ -34,6 +34,7 @@ export default {
       raw: 'Show the text that gets copied', preview: 'Preview',
       send: 'Send', sendAll: 'Send all', sending: 'Sending…', sent: 'Sent ✓', allSent: 'All sent ✓', sendFailed: 'Send failed',
       hintMcp: 'Send directly to the agent conversation, or copy as Markdown.',
+      quote: 'Quote', removeQuote: 'Remove quote',
       count: { answered: 'Answered: {n}', comments: 'Comments: {n}', remarks: 'Remarks: {n}' },
     },
     closeAfter: { closing: 'Closing this tab in {n}s', keep: 'Keep open', closeFailed: 'Reply copied. You can close this tab now.' },

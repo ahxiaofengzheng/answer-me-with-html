@@ -41,6 +41,7 @@ export default {
       raw: '查看將複製的文字', preview: '預覽',
       send: '傳送', sendAll: '統一傳送', sending: '傳送中…', sent: '已傳送 ✓', allSent: '已全部傳送 ✓', sendFailed: '傳送失敗',
       hintMcp: '直接傳送到目前 Agent 對話，或複製 Markdown 文字。',
+      quote: '引用', removeQuote: '刪除引用',
       count: { answered: '已作答 {n} 項', comments: '評論 {n} 則', remarks: '標註 {n} 處' },
     },
     closeAfter: { closing: '{n} 秒後關閉此分頁', keep: '保持開啟', closeFailed: '回覆已複製，現在可以關閉此分頁。' },
