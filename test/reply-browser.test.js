@@ -179,7 +179,7 @@ test('reply: picks and comments become one reply, and both survive a reload', { 
   const reply = await evaluate(`(() => {
     document.querySelector('input[value="Yes"]').click();
     document.querySelector('#panel-C .am-comment-btn').click();
-    const box = document.querySelector('#panel-C .am-comment textarea');
+    const box = document.querySelector('#panel-C .am-comment-input');
     box.value = 'Make the TTL a setting.';
     box.dispatchEvent(new Event('input'));
     document.querySelector('[data-am="reply"]').click();
@@ -204,7 +204,7 @@ test('reply: picks and comments become one reply, and both survive a reload', { 
   await load();
   const after = await evaluate(`({
     memcached: document.querySelector('input[value="Memcached"]').checked,
-    comment: document.querySelector('#panel-C .am-comment textarea').value,
+    comment: document.querySelector('#panel-C .am-comment-input').value,
     open: !document.querySelector('#panel-C .am-comment').hidden,
   })`);
   assert.deepEqual(after, { memcached: true, comment: 'Make the TTL a setting.', open: true });
@@ -216,7 +216,7 @@ test('comments open: empty comment boxes start open and count as no comments', {
     buttons: document.querySelectorAll('.am-comment-btn').length,
     open: [...document.querySelectorAll('.am-comment')].map((wrap) => !wrap.hidden),
     expanded: [...document.querySelectorAll('.am-comment-btn')].map((btn) => btn.getAttribute('aria-expanded')),
-    values: [...document.querySelectorAll('.am-comment textarea')].map((box) => box.value),
+    values: [...document.querySelectorAll('.am-comment-input')].map((box) => box.value),
     marked: document.querySelectorAll('.am-comment-btn--on').length,
     barHidden: document.querySelector('.am-reply-bar').hidden,
   }))()`);
@@ -248,7 +248,7 @@ test('reply: a mock ask, suggested control, real ask and panel inside a preview 
   await evaluate(`(() => {
     document.querySelector('input[value="Outer A"]').click();
     document.querySelector('#panel-A .am-comment-btn').click();
-    const box = document.querySelector('#panel-A .am-comment textarea');
+    const box = document.querySelector('#panel-A .am-comment-input');
     box.value = 'real note';
     box.dispatchEvent(new Event('input'));
   })()`);
@@ -471,7 +471,7 @@ test('reply: a served page keeps the answers across a server restart', { skip: S
     await evaluate(`(() => {
       document.querySelector('input[value="Memcached"]').click();
       document.querySelector('#panel-C .am-comment-btn').click();
-      const box = document.querySelector('#panel-C .am-comment textarea');
+      const box = document.querySelector('#panel-C .am-comment-input');
       box.value = 'Survives the restart.';
       box.dispatchEvent(new Event('input'));
       return true;
@@ -487,7 +487,7 @@ test('reply: a served page keeps the answers across a server restart', { skip: S
     srv = await startServer({ home, port: 0, secretFile });
     await navigate(pageLink(srv, 'pages', 'served.html'));
     assert.equal(await evaluate('document.querySelector("input[value=Memcached]").checked'), true, 'the answer is back');
-    assert.equal(await evaluate('document.querySelector("#panel-C .am-comment textarea").value'), 'Survives the restart.');
+    assert.equal(await evaluate('document.querySelector("#panel-C .am-comment-input").value'), 'Survives the restart.');
   } finally {
     await srv.close();
   }
@@ -701,7 +701,7 @@ window.__pushToolResult = (structuredContent) => {
     // Step 1: Per-panel Send from panel A.
     await evaluate(inFrame(`
       doc.querySelector('#panel-A .am-comment-btn').click();
-      const box = doc.querySelector('#panel-A .am-comment textarea');
+      const box = doc.querySelector('#panel-A .am-comment-input');
       box.value = 'Keep Redis Cluster.';
       box.dispatchEvent(new Event('input', { bubbles: true }));
       doc.querySelector('#panel-A .am-btn--send-one').click();
@@ -718,7 +718,7 @@ window.__pushToolResult = (structuredContent) => {
     await evaluate(inFrame(`
       doc.querySelector('#panel-A input[value="Memcached"]').click();
       doc.querySelector('#panel-C .am-comment-btn').click();
-      const boxC = doc.querySelector('#panel-C .am-comment textarea');
+      const boxC = doc.querySelector('#panel-C .am-comment-input');
       boxC.value = 'Check retry backoff.';
       boxC.dispatchEvent(new Event('input', { bubbles: true }));
       doc.querySelector('.am-reply-bar .am-btn--reply').click();
@@ -732,7 +732,7 @@ window.__pushToolResult = (structuredContent) => {
 
     // Step 3: Edit panel A comment after sending -> re-enables Send and clears Sent status; Send all sends only the updated panel A comment.
     await evaluate(inFrame(`
-      const boxA = doc.querySelector('#panel-A .am-comment textarea');
+      const boxA = doc.querySelector('#panel-A .am-comment-input');
       boxA.value = 'Keep Redis Cluster with sentinel.';
       boxA.dispatchEvent(new Event('input', { bubbles: true }));
     `));
@@ -746,11 +746,11 @@ window.__pushToolResult = (structuredContent) => {
     // Step 4: Patch remount with preserved host state, then send from panel D once (verifies mount scope disposes old listeners).
     await evaluate('window.__pushToolResult({ pageId: "e2e-page", title: "Cache for the session store", fileName: "e2e-page.html", filePath: ' + JSON.stringify(initialFile) + ', html: ' + JSON.stringify(patchedHtml) + ', state: JSON.parse(JSON.stringify(window.__mcpLog.state)) })');
     assert.ok(await until(inFrame('return doc.body.textContent.includes("Patched panel C guidance for rollback readiness.");')), 'patched body mounted');
-    assert.ok(await until(inFrame('return doc.querySelector("#panel-A .am-comment textarea").value === "Keep Redis Cluster with sentinel." && doc.querySelector("#panel-A .am-comment-status").textContent === "Sent ✓" && doc.querySelector("#panel-C .am-comment textarea").value === "Check retry backoff.";')), 'saved comments and sent status survived patch remount');
+    assert.ok(await until(inFrame('return doc.querySelector("#panel-A .am-comment-input").value === "Keep Redis Cluster with sentinel." && doc.querySelector("#panel-A .am-comment-status").textContent === "Sent ✓" && doc.querySelector("#panel-C .am-comment-input").value === "Check retry backoff.";')), 'saved comments and sent status survived patch remount');
 
     await evaluate(inFrame(`
       doc.querySelector('#panel-D .am-comment-btn').click();
-      const boxD = doc.querySelector('#panel-D .am-comment textarea');
+      const boxD = doc.querySelector('#panel-D .am-comment-input');
       boxD.value = 'Ship Thursday morning.';
       boxD.dispatchEvent(new Event('input', { bubbles: true }));
       doc.querySelector('#panel-D .am-btn--send-one').click();
@@ -760,6 +760,399 @@ window.__pushToolResult = (structuredContent) => {
     assert.equal(await evaluate('window.__mcpLog.messages.length'), 4, 'remount must not leave duplicate listeners');
     const msg4 = await evaluate('window.__mcpLog.messages[3]');
     assert.ok(msg4.includes('Ship Thursday morning.'));
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('reply: standalone file:// selection quote popover, chip delete/copy/cut/paste across panels, reply view, and reload', { skip: SKIP }, async () => {
+  const quoteDraft = [
+    '---',
+    'title: Inline Quote E2E',
+    'lang: en',
+    '---',
+    '## A Energy equation',
+    'Keep budget bounded and check $E=mc^2$ in the cache.',
+    '',
+    '## B Follow-up panel',
+    'Compare latency targets carefully.',
+    '',
+    '## C Third panel',
+    'Verify rollback safety.',
+    '',
+  ].join('\n');
+  writeFileSync(join(tmp, 'quote.md'), quoteDraft);
+  const quoteFile = join(tmp, 'quote.html');
+  execFileSync(process.execPath, [join(ROOT, 'bin/am.js'), 'render', join(tmp, 'quote.md'), '-o', quoteFile, '--no-open'], {
+    env: { ...process.env, AM_NO_UPDATE_CHECK: '1', AM_HOME: join(tmp, 'home') }, stdio: 'pipe',
+  });
+
+  const until = async (expr) => {
+    for (let i = 0; i < 50; i += 1) {
+      if (await evaluate(expr)) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return false;
+  };
+
+  await load(quoteFile);
+
+  // 1. Cross-panel selection hides the quote popover.
+  await evaluate(`(() => {
+    const pA = document.querySelector('#panel-A .am-panel-body p');
+    const pB = document.querySelector('#panel-B .am-panel-body p');
+    const r = document.createRange();
+    r.setStartBefore(pA.firstChild);
+    r.setEndAfter(pB.lastChild);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    document.dispatchEvent(new Event('selectionchange'));
+  })()`);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await evaluate('document.querySelector(".am-quote-pop").hidden'), true);
+
+  // 2. Selecting prose + inline math in panel A shows click-only popover (no <kbd>, Ctrl+L leaves selection untouched).
+  await evaluate(`(() => {
+    const pA = document.querySelector('#panel-A .am-panel-body p');
+    const r = document.createRange();
+    r.selectNodeContents(pA);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    document.dispatchEvent(new Event('selectionchange'));
+  })()`);
+  assert.ok(await until('!document.querySelector(".am-quote-pop").hidden'), 'quote popover appeared for panel A selection');
+  const popMeta = await evaluate(`(() => {
+    const pop = document.querySelector('.am-quote-pop');
+    const ev = new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, bubbles: true, cancelable: true });
+    document.dispatchEvent(ev);
+    return {
+      hasKbd: pop.querySelector('kbd') !== null,
+      ctrlLDefaultPrevented: ev.defaultPrevented,
+      chipCountBeforeClick: document.querySelectorAll('#panel-A .am-quote-chip').length,
+    };
+  })()`);
+  assert.deepEqual(popMeta, { hasKbd: false, ctrlLDefaultPrevented: false, chipCountBeforeClick: 0 });
+
+  await evaluate('document.querySelector(".am-quote-pop-btn").click()');
+  const afterQuote = await evaluate(`(() => {
+    const wrap = document.querySelector('#panel-A .am-comment');
+    const chip = wrap.querySelector('.am-quote-chip');
+    const icon = chip?.querySelector('.am-quote-icon');
+    const style = icon ? getComputedStyle(icon) : null;
+    return {
+      open: !wrap.hidden,
+      popHidden: document.querySelector('.am-quote-pop').hidden,
+      hasIconSvg: Boolean(icon?.querySelector('svg')),
+      iconColor: style?.color,
+      quoteText: chip?.querySelector('.am-quote-text')?.textContent,
+      boxValue: wrap.querySelector('.am-comment-input').value,
+    };
+  })()`);
+  assert.equal(afterQuote.open, true);
+  assert.equal(afterQuote.popHidden, true);
+  assert.equal(afterQuote.hasIconSvg, true);
+  assert.notEqual(afterQuote.iconColor, 'rgb(0, 0, 0)');
+  assert.equal(afterQuote.quoteText, 'Keep budget bounded and check $E=mc^2$ in the cache.');
+  assert.equal(afterQuote.boxValue, '\u275d Keep budget bounded and check $E=mc^2$ in the cache. \u275e');
+
+  // 3. Copy & paste mixed chip + text from panel A to panel B, then cut a second chip from panel A to panel C.
+  const copyPaste = await evaluate(`(() => {
+    const boxA = document.querySelector('#panel-A .am-comment-input');
+    boxA.append(document.createTextNode('after note'));
+    boxA.dispatchEvent(new Event('input', { bubbles: true }));
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.setStartBefore(boxA.querySelector('.am-quote-chip'));
+    r.setEndAfter(boxA.lastChild);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    const dt = new DataTransfer();
+    boxA.dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }));
+
+    document.querySelector('#panel-B .am-comment-btn').click();
+    const boxB = document.querySelector('#panel-B .am-comment-input');
+    boxB.focus();
+    const rB = document.createRange();
+    rB.selectNodeContents(boxB);
+    rB.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(rB);
+    boxB.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+
+    // Cut chip from panel A into panel C.
+    const rCut = document.createRange();
+    rCut.selectNode(boxA.querySelector('.am-quote-chip'));
+    sel.removeAllRanges();
+    sel.addRange(rCut);
+    const dtCut = new DataTransfer();
+    boxA.dispatchEvent(new ClipboardEvent('cut', { clipboardData: dtCut, bubbles: true, cancelable: true }));
+
+    document.querySelector('#panel-C .am-comment-btn').click();
+    const boxC = document.querySelector('#panel-C .am-comment-input');
+    boxC.focus();
+    const rC = document.createRange();
+    rC.selectNodeContents(boxC);
+    rC.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(rC);
+    boxC.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dtCut, bubbles: true, cancelable: true }));
+
+    // Paste plain canonical quote text into panel C too.
+    const dtPlain = new DataTransfer();
+    dtPlain.setData('text/plain', '\\u275dPlain quote text\\u275e extra');
+    boxC.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dtPlain, bubbles: true, cancelable: true }));
+
+    return {
+      copiedHtmlHasMarker: dt.getData('text/html').includes('data-am-quote='),
+      copiedPlain: dt.getData('text/plain'),
+      aChips: boxA.querySelectorAll('.am-quote-chip').length,
+      aVal: boxA.value,
+      bChips: boxB.querySelectorAll('.am-quote-chip').length,
+      bVal: boxB.value,
+      cChips: boxC.querySelectorAll('.am-quote-chip').length,
+      cVal: boxC.value,
+    };
+  })()`);
+  assert.equal(copyPaste.copiedHtmlHasMarker, true);
+  assert.match(copyPaste.copiedPlain, /^\u275d Keep budget bounded and check \$E=mc\^2\$ in the cache\. \u275e\s*after note$/);
+  assert.equal(copyPaste.aChips, 0);
+  assert.equal(copyPaste.aVal, 'after note');
+  assert.equal(copyPaste.bChips, 1);
+  assert.match(copyPaste.bVal, /^\u275d Keep budget bounded and check \$E=mc\^2\$ in the cache\. \u275e\s*after note$/);
+  assert.equal(copyPaste.cChips, 2);
+  assert.match(copyPaste.cVal, /Plain quote text/);
+
+  // 4. Delete one chip in panel C by clicking .am-quote-remove, and add a new chip in panel A to test click+Backspace & caret+Backspace.
+  const deleted = await evaluate(`(() => {
+    const boxC = document.querySelector('#panel-C .am-comment-input');
+    boxC.querySelector('.am-quote-remove').click();
+    const boxA = document.querySelector('#panel-A .am-comment-input');
+    boxA.value = '\u275dOne\u275e \u275dTwo\u275e';
+    boxA.dispatchEvent(new Event('input', { bubbles: true }));
+    // Select first chip by clicking it, then Backspace.
+    const chipsA = boxA.querySelectorAll('.am-quote-chip');
+    chipsA[0].click();
+    boxA.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+    // Place collapsed caret right after remaining chip, then Backspace.
+    const remaining = boxA.querySelector('.am-quote-chip');
+    const r = document.createRange();
+    r.setStartAfter(remaining);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    boxA.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+    return {
+      cChipsLeft: boxC.querySelectorAll('.am-quote-chip').length,
+      aChipsLeft: boxA.querySelectorAll('.am-quote-chip').length,
+    };
+  })()`);
+  assert.deepEqual(deleted, { cChipsLeft: 1, aChipsLeft: 0 });
+
+  // 5. Reply preview & raw output preserve quote lines, and localStorage persists across reload on file://.
+  const replyOut = await evaluate(`(() => {
+    document.querySelector('[data-am="reply"]').click();
+    const sheet = document.querySelector('dialog.am-reply');
+    const res = {
+      qmarks: sheet.querySelectorAll('.am-reply-view .am-rv-qmark').length,
+      raw: sheet.querySelector('textarea').value,
+    };
+    sheet.close();
+    return res;
+  })()`);
+  assert.ok(replyOut.qmarks >= 2, 'reply preview renders blue quote marks');
+  assert.match(replyOut.raw, /^  > \u275d Keep budget bounded and check \$E=mc\^2\$ in the cache\.$/m);
+
+  await load(quoteFile);
+  const reloaded = await evaluate(`({
+    bOpen: !document.querySelector('#panel-B .am-comment').hidden,
+    bChips: document.querySelectorAll('#panel-B .am-comment-input .am-quote-chip').length,
+    bVal: document.querySelector('#panel-B .am-comment-input').value,
+  })`);
+  assert.equal(reloaded.bOpen, true);
+  assert.equal(reloaded.bChips, 1);
+  assert.match(reloaded.bVal, /^\u275d Keep budget bounded/);
+});
+
+test('mcp viewer: selection quote popover, per-panel send, and patch remount cleanup', { skip: SKIP }, async () => {
+  const mcpDir = join(tmp, 'mcp-quote-e2e');
+  mkdirSync(mcpDir, { recursive: true });
+  const qDraft = [
+    '---',
+    'title: Viewer Quote E2E',
+    'lang: en',
+    '---',
+    '## A Architecture',
+    'Keep session tokens stateless across restarts.',
+    '',
+    '## B Rollback',
+    'Initial rollback note.',
+    '',
+  ].join('\n');
+  writeFileSync(join(mcpDir, 'q.md'), qDraft);
+  const initialFile = join(mcpDir, 'initial.html');
+  execFileSync(process.execPath, [join(ROOT, 'bin/am.js'), 'render', join(mcpDir, 'q.md'), '-o', initialFile, '--no-open'], {
+    env: { ...process.env, AM_NO_UPDATE_CHECK: '1', AM_HOME: mcpDir }, stdio: 'pipe',
+  });
+  const initialHtml = readFileSync(initialFile, 'utf8');
+  execFileSync(process.execPath, [join(ROOT, 'bin/am.js'), 'patch', initialFile, '--panel', 'B', '--no-open'], {
+    input: 'Patched rollback checklist.\n',
+    env: { ...process.env, AM_NO_UPDATE_CHECK: '1', AM_HOME: mcpDir },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const patchedHtml = readFileSync(initialFile, 'utf8');
+  const viewerHtml = await getMcpViewerHtml();
+
+  const hostHtml = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Mock MCP Host Quote</title></head>
+<body>
+<iframe id="am-frame" src="/viewer.html" style="width:1280px;height:900px;border:0"></iframe>
+<script>
+window.__mcpLog = { initialized: false, messages: [], state: {} };
+const frame = document.getElementById('am-frame');
+window.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.jsonrpc !== '2.0') return;
+  if (msg.method === 'ui/initialize') {
+    ev.source.postMessage({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: '2026-01-26',
+        hostInfo: { name: 'mock-antigravity', version: '1.0.0' },
+        hostCapabilities: { message: { text: {} }, openLinks: {}, serverTools: {} },
+        hostContext: { theme: 'light' },
+      },
+    }, '*');
+    return;
+  }
+  if (msg.method === 'ui/notifications/initialized') {
+    window.__mcpLog.initialized = true;
+    return;
+  }
+  if (msg.method === 'ui/message') {
+    window.__mcpLog.messages.push(msg.params.content.map((c) => c.text).join('\\n'));
+    ev.source.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+    return;
+  }
+  if (msg.method === 'tools/call') {
+    if (msg.params.name === 'am_app_save_state') {
+      Object.assign(window.__mcpLog.state, msg.params.arguments.patch);
+      ev.source.postMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { content: [{ type: 'text', text: 'Saved state.' }], structuredContent: { pageId: msg.params.arguments.pageId, state: window.__mcpLog.state } },
+      }, '*');
+      return;
+    }
+    ev.source.postMessage({ jsonrpc: '2.0', id: msg.id, result: { content: [], structuredContent: {} } }, '*');
+  }
+});
+window.__pushToolResult = (structuredContent) => {
+  frame.contentWindow.postMessage({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: { content: [{ type: 'text', text: 'Rendered' }], structuredContent },
+  }, '*');
+};
+</script>
+</body>
+</html>`;
+
+  const server = createServer((req, res) => {
+    if (req.url === '/viewer.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(viewerHtml);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(hostHtml);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+
+  const until = async (expr) => {
+    for (let i = 0; i < 60; i += 1) {
+      if (await evaluate(expr)) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  };
+  const inFrame = (body) => `(() => { const doc = document.getElementById('am-frame').contentDocument; ${body} })()`;
+
+  try {
+    const loaded = cdp.once('Page.loadEventFired');
+    await send('Page.navigate', { url: `http://127.0.0.1:${port}/host.html` });
+    await loaded;
+    assert.ok(await until('window.__mcpLog.initialized'), 'viewer initialized');
+
+    await send('Runtime.evaluate', {
+      expression: `window.__pushToolResult(${JSON.stringify({
+        pageId: 'mcp-quote-page',
+        title: 'Viewer Quote E2E',
+        fileName: 'mcp-quote-page.html',
+        filePath: initialFile,
+        html: initialHtml,
+        state: {},
+      })})`,
+      returnByValue: true,
+    });
+    assert.ok(await until(inFrame('return doc.querySelectorAll(".am-panel").length >= 2;')), 'viewer mounted initial HTML');
+
+    // Select text inside panel A of iframe viewer -> click Quote popover -> append note -> Send panel A.
+    await evaluate(inFrame(`
+      const pA = doc.querySelector('#panel-A .am-panel-body p');
+      const r = doc.createRange();
+      r.selectNodeContents(pA);
+      const sel = doc.defaultView.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      doc.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      doc.dispatchEvent(new Event('selectionchange'));
+    `));
+    assert.ok(await until(inFrame('return doc.querySelector(".am-quote-pop") && !doc.querySelector(".am-quote-pop").hidden;')), 'quote popover visible inside MCP viewer');
+
+    await evaluate(inFrame(`
+      doc.querySelector('.am-quote-pop-btn').click();
+      const boxA = doc.querySelector('#panel-A .am-comment-input');
+      boxA.append(doc.createTextNode('Verify expiry window.'));
+      boxA.dispatchEvent(new Event('input', { bubbles: true }));
+      doc.querySelector('#panel-A .am-btn--send-one').click();
+    `));
+    assert.ok(await until('window.__mcpLog.messages.length === 1'), 'sent quoted comment from MCP viewer');
+    const sentMsg = await evaluate('window.__mcpLog.messages[0]');
+    assert.match(sentMsg, /^  > \u275d Keep session tokens stateless across restarts\.$/m);
+    assert.match(sentMsg, /^  > Verify expiry window\.$/m);
+    assert.ok(await until('window.__mcpLog.state?.reply?.comments?.A?.includes("Keep session tokens stateless")'), 'saved quoted state via MCP');
+
+    // Leave selection open, then patch-remount panel B and verify old quote popover is cleaned up while panel A chip survives.
+    await evaluate(inFrame(`
+      const pB = doc.querySelector('#panel-B .am-panel-body p');
+      const r = doc.createRange();
+      r.selectNodeContents(pB);
+      const sel = doc.defaultView.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      doc.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    `));
+    assert.ok(await until(inFrame('return doc.querySelector(".am-quote-pop") && !doc.querySelector(".am-quote-pop").hidden;')));
+
+    await evaluate('window.__pushToolResult({ pageId: "mcp-quote-page", title: "Viewer Quote E2E", fileName: "mcp-quote-page.html", filePath: ' + JSON.stringify(initialFile) + ', html: ' + JSON.stringify(patchedHtml) + ', state: JSON.parse(JSON.stringify(window.__mcpLog.state)) })');
+    assert.ok(await until(inFrame('return doc.body.textContent.includes("Patched rollback checklist.");')), 'patched body mounted');
+    const remounted = await evaluate(inFrame(`
+      const pops = doc.querySelectorAll('.am-quote-pop');
+      return {
+        popCount: pops.length,
+        popHidden: pops[0]?.hidden ?? null,
+        chipCountA: doc.querySelectorAll('#panel-A .am-quote-chip').length,
+      };
+    `));
+    assert.deepEqual(remounted, { popCount: 1, popHidden: true, chipCountA: 1 });
   } finally {
     await new Promise((r) => server.close(r));
   }
