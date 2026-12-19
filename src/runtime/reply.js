@@ -24,6 +24,7 @@ if (replyBtn) {
   const keyOf = (ask) => textOf(ask.querySelector('legend')) ?? ask.dataset.ask;
   const touched = new Set();
   const boxes = new Map();
+  const panelControllers = new Map();
   const panelSyncs = [];
   // The bar is built below with the sheet; the handlers that change the counts only call this.
   let refreshBar = () => {};
@@ -118,17 +119,25 @@ if (replyBtn) {
     btn.setAttribute('aria-label', `${ui.comment} ${id}`);
     btn.setAttribute('aria-expanded', 'false');
     const wrap = Object.assign(document.createElement('div'), { className: 'am-comment', hidden: true });
-    const box = Object.assign(document.createElement('textarea'), { rows: 3, placeholder: ui.commentHint, value: saved.comments?.[id] ?? '' });
-    box.setAttribute('aria-label', `${ui.comment} ${id}`);
+    let sendingOne = false;
+    let failTimer = null;
     const actions = Object.assign(document.createElement('div'), { className: 'am-comment-actions', hidden: !canSend });
     const status = Object.assign(document.createElement('span'), { className: 'am-comment-status' });
     status.setAttribute('aria-live', 'polite');
     const sendOne = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--send-one', textContent: ui.send });
     actions.append(status, sendOne);
+    const editor = createCommentEditor({
+      placeholder: ui.commentHint,
+      ariaLabel: `${ui.comment} ${id}`,
+      removeLabel: ui.removeQuote,
+      initialValue: saved.comments?.[id] ?? '',
+      onCtrlEnter: () => {
+        if (canSend && !sendOne.disabled) sendOne.click();
+      },
+    });
+    const box = editor.element;
     wrap.append(box, actions);
 
-    let sendingOne = false;
-    let failTimer = null;
     const syncPanel = () => {
       const hasText = Boolean(box.value.trim());
       const isSent = hasText && box.value === (sent.comments[id] ?? '');
@@ -144,7 +153,7 @@ if (replyBtn) {
     };
     btn.addEventListener('click', () => {
       show(wrap.hidden);
-      if (!wrap.hidden) box.focus();
+      if (!wrap.hidden) editor.focus();
     });
     box.addEventListener('input', () => {
       if (!box.value.trim() && sent.comments[id]) delete sent.comments[id];
@@ -152,12 +161,6 @@ if (replyBtn) {
       syncPanel();
       save();
       refreshBar();
-    });
-    box.addEventListener('keydown', (e) => {
-      if (canSend && e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing && !sendOne.disabled) {
-        e.preventDefault();
-        sendOne.click();
-      }
     });
     sendOne.addEventListener('click', async () => {
       if (!canSend || sendingOne || !box.value.trim()) return;
@@ -187,7 +190,214 @@ if (replyBtn) {
     (panel.querySelector('.am-panel-head') ?? panel).append(btn);
     panel.append(wrap);
     boxes.set(id, box);
+    panelControllers.set(id, { show, editor, box });
   }
+
+  // Floating selection-quote popover: click-only (no global shortcut) so it never competes with host or browser keybindings.
+  const POP_QUOTE_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.7 3.2L5.9 2.2C3.3 3.8 2 6.2 2 9.1c0 2.3 1.2 3.9 3 3.9 1.3 0 2.3-1 2.3-2.3S6.3 8.4 5 8.4c-.3 0-.6.05-.9.15.3-1.9 1.2-3.6 2.6-5.35zm7.2 0l-.8-1c-2.6 1.6-3.9 4-3.9 6.9 0 2.3 1.2 3.9 3 3.9 1.3 0 2.3-1 2.3-2.3s-1-2.3-2.3-2.3c-.3 0-.6.05-.9.15.3-1.9 1.2-3.6 2.6-5.35z"/></svg>';
+  const quotePop = Object.assign(document.createElement('div'), { className: 'am-quote-pop', hidden: true });
+  quotePop.setAttribute('role', 'toolbar');
+  quotePop.setAttribute('aria-label', ui.quote);
+  quotePop.dataset.exportSkip = '';
+  const quoteBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'am-quote-pop-btn' });
+  quoteBtn.innerHTML = `${POP_QUOTE_SVG}<span></span>`;
+  quoteBtn.querySelector('span').textContent = ui.quote;
+  quoteBtn.setAttribute('aria-label', ui.quote);
+  quotePop.append(quoteBtn);
+  document.body.append(quotePop);
+
+  const realPanelOf = (node) => {
+    let cur = node?.nodeType === 3 ? node.parentElement : node;
+    while (cur) {
+      const panel = cur.closest?.('.am-panel');
+      if (!panel) return null;
+      if (panels.includes(panel)) return panel;
+      cur = panel.parentElement;
+    }
+    return null;
+  };
+
+  const EXCLUDED_SEL = '.am-comment, .am-comment-btn, .am-quote-pop, .am-remark-pop, input, textarea, select, [contenteditable="true"], [contenteditable=""]';
+  const SKIP_NODE_SEL = '.am-comment, .am-comment-btn, .am-mark-note, .am-code-copy, .am-diagram-expand, button, script, style';
+  const BLOCK_TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr, dt, dd, figure, div.am-math-block, .am-callout, .am-tl-item, .am-annot, .am-lim, .am-codeblock, .am-ln';
+  const CELL_TEXT_SEL = 'td, th, .am-kv-cell, .am-timeline--h .am-tl-when, .am-timeline--h .am-tl-title';
+
+  const extractRangeText = (range, panel) => {
+    const out = [];
+    const textSoFar = () => out.join('');
+    const endsWith = (ch) => {
+      const s = textSoFar();
+      return s.endsWith(ch);
+    };
+    const trimEndSpace = () => {
+      while (out.length && /^[ \t]+$/.test(out[out.length - 1])) out.pop();
+      if (out.length) out[out.length - 1] = out[out.length - 1].replace(/[ \t]+$/, '');
+    };
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        let intersects = false;
+        try { intersects = range.intersectsNode(node); } catch { intersects = false; }
+        if (!intersects) return;
+        const start = node === range.startContainer ? range.startOffset : 0;
+        const end = node === range.endContainer ? range.endOffset : node.data.length;
+        let piece = node.data.slice(start, end).replace(WJ, '');
+        if (!piece) return;
+        if (/^[ \t]*\n[\s]*$/.test(piece) && !node.parentElement?.closest('pre, .am-code')) {
+          if (!out.length || endsWith('\n') || endsWith(' ')) return;
+          piece = ' ';
+        }
+        out.push(piece);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (node.matches?.(SKIP_NODE_SEL)) return;
+      let intersects = false;
+      try { intersects = range.intersectsNode(node); } catch { intersects = false; }
+      if (!intersects) return;
+      if (node.hasAttribute?.('data-am-tex')) {
+        const tex = node.getAttribute('data-am-tex');
+        if (tex) out.push(tex);
+        return;
+      }
+      if (node.tagName === 'BR') {
+        out.push('\n');
+        return;
+      }
+      const isBlock = node !== panel && node.matches?.(BLOCK_TEXT_SEL);
+      const isCell = !isBlock && node !== panel && node.matches?.(CELL_TEXT_SEL);
+      if (isBlock && out.length && !endsWith('\n')) {
+        trimEndSpace();
+        if (out.length && !endsWith('\n')) out.push('\n');
+      } else if (isCell && out.length && !endsWith(' ') && !endsWith('\n')) {
+        out.push(' ');
+      }
+      for (const child of node.childNodes) walk(child);
+      if (isBlock && out.length && !endsWith('\n')) {
+        trimEndSpace();
+        if (out.length && !endsWith('\n')) out.push('\n');
+      }
+    };
+    walk(panel);
+    const normalized = out.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    return normalized || null;
+  };
+
+  const selectionTarget = () => {
+    const sel = window.getSelection?.();
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    const sEl = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer;
+    const eEl = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer;
+    if (!sEl || !eEl || sEl.closest(EXCLUDED_SEL) || eEl.closest(EXCLUDED_SEL)) return null;
+    const panel = realPanelOf(sEl);
+    if (!panel || panel !== realPanelOf(eEl)) return null;
+    const id = panel.id.replace(/^panel-/, '');
+    if (!panelControllers.has(id)) return null;
+    const text = extractRangeText(range, panel);
+    if (!text) return null;
+    return { id, text, range };
+  };
+
+  let pendingQuote = null;
+  let quoteTimer = null;
+  let quoteDragging = false;
+  let quoteScrollRaf = 0;
+
+  const hideQuotePop = () => {
+    clearTimeout(quoteTimer);
+    quoteTimer = null;
+    cancelAnimationFrame(quoteScrollRaf);
+    quoteScrollRaf = 0;
+    pendingQuote = null;
+    quotePop.hidden = true;
+  };
+
+  const placeQuotePop = (range) => {
+    const rects = [...(range.getClientRects?.() ?? [])].filter((r) => r.width > 0 || r.height > 0);
+    const rect = rects.length ? rects[rects.length - 1] : range.getBoundingClientRect?.();
+    if (!rect || (rect.width === 0 && rect.height === 0)) return false;
+    if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
+    quotePop.hidden = false;
+    const w = quotePop.offsetWidth || 84;
+    const h = quotePop.offsetHeight || 30;
+    const desiredX = rect.right - w / 2;
+    const left = Math.max(8, Math.min(desiredX, window.innerWidth - w - 8));
+    const below = rect.bottom + 6 + h <= window.innerHeight - 8;
+    const top = below ? rect.bottom + 6 : Math.max(8, rect.top - h - 6);
+    quotePop.style.left = `${Math.round(left)}px`;
+    quotePop.style.top = `${Math.round(top)}px`;
+    return true;
+  };
+
+  const refreshQuotePop = () => {
+    const hit = selectionTarget();
+    if (!hit) {
+      hideQuotePop();
+      return;
+    }
+    pendingQuote = { id: hit.id, text: hit.text };
+    if (!placeQuotePop(hit.range)) hideQuotePop();
+  };
+
+  const scheduleQuotePop = (delay = 0) => {
+    clearTimeout(quoteTimer);
+    quoteTimer = setTimeout(refreshQuotePop, delay);
+  };
+
+  quotePop.addEventListener('pointerdown', (e) => e.preventDefault());
+  quotePop.addEventListener('mousedown', (e) => e.preventDefault());
+  quoteBtn.addEventListener('click', () => {
+    const target = selectionTarget() ?? pendingQuote;
+    if (!target) {
+      hideQuotePop();
+      return;
+    }
+    const ctrl = panelControllers.get(target.id);
+    if (!ctrl) {
+      hideQuotePop();
+      return;
+    }
+    ctrl.show(true);
+    ctrl.editor.insertQuote(target.text);
+    window.getSelection?.()?.removeAllRanges();
+    hideQuotePop();
+    ctrl.editor.focus();
+    ctrl.box.scrollIntoView?.({ block: 'nearest' });
+  });
+
+  document.addEventListener('pointerdown', (e) => {
+    if (quotePop.contains(e.target)) return;
+    quoteDragging = true;
+    hideQuotePop();
+  });
+  document.addEventListener('pointerup', () => {
+    if (!quoteDragging) return;
+    quoteDragging = false;
+    scheduleQuotePop(0);
+  });
+  document.addEventListener('mouseup', () => {
+    quoteDragging = false;
+    scheduleQuotePop(0);
+  });
+  document.addEventListener('keyup', (e) => {
+    if (e.key === 'Escape') {
+      hideQuotePop();
+      return;
+    }
+    if (e.shiftKey || e.key.startsWith('Arrow')) scheduleQuotePop(20);
+  });
+  document.addEventListener('selectionchange', () => {
+    if (!quoteDragging) scheduleQuotePop(120);
+  });
+  window.addEventListener('resize', hideQuotePop);
+  document.addEventListener('scroll', () => {
+    if (quotePop.hidden || quoteScrollRaf) return;
+    quoteScrollRaf = requestAnimationFrame(() => {
+      quoteScrollRaf = 0;
+      refreshQuotePop();
+    });
+  }, true);
 
   const sheet = document.createElement('dialog');
   sheet.className = 'am-reply';

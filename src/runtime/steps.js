@@ -121,7 +121,7 @@
       if (isLine) root.focus({ preventScroll: true });
     });
     root.addEventListener('keydown', (e) => {
-      if (e.target.closest('input, textarea, select') || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.target.closest('input, textarea, select, [contenteditable]') || e.altKey || e.ctrlKey || e.metaKey) return;
       const el = e.target.closest('[data-link]');
       const pickable = el && !el.classList.contains('am-ln') && (!el.closest('.am-steps-list') || el.classList.contains('am-steps-entry'));
       const item = pickable && !e.target.closest('a') ? el : null;

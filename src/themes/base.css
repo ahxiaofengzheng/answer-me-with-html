@@ -160,11 +160,46 @@ code, pre, kbd { font-family: var(--font-mono); }
 .am-panel--bare { position: relative; }
 .am-panel--bare > .am-comment-btn { position: absolute; top: 4px; inset-inline-end: 0; }
 .am-comment { padding: 0 14px 12px; }
-.am-comment textarea, .am-reply textarea {
+.am-comment textarea, .am-comment-input, .am-reply textarea {
   width: 100%; font: var(--am-fs-text)/1.5 var(--font-sans); color: var(--ink); background: var(--paper);
-  border: 1px solid var(--line-2); border-radius: var(--radius); padding: 8px 10px; resize: vertical;
+  border: 1px solid var(--line-2); border-radius: var(--radius); padding: 8px 10px;
 }
-.am-comment textarea:focus-visible, .am-reply textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.am-comment textarea, .am-reply textarea { resize: vertical; }
+.am-comment-input {
+  min-height: 4.9em; max-height: 16em; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  text-align: start; cursor: text;
+}
+.am-comment-input:empty::before { content: attr(data-placeholder); color: var(--ink-3); pointer-events: none; }
+.am-comment textarea:focus-visible, .am-comment-input:focus-visible, .am-reply textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.am-quote-chip {
+  display: inline-flex; align-items: baseline; gap: 5px; max-width: 100%; margin: 1px 2px; padding: 1px 6px;
+  vertical-align: baseline; border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 8%, var(--paper));
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line-2));
+  color: var(--ink); line-height: 1.45; cursor: pointer;
+}
+.am-quote-chip.is-selected { outline: 2px solid var(--accent); outline-offset: 1px; background: var(--accent-bg); }
+.am-quote-icon { flex: none; display: inline-flex; align-self: center; color: var(--accent); user-select: none; -webkit-user-select: none; }
+.am-quote-text { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.am-quote-remove {
+  flex: none; border: 0; background: transparent; color: var(--ink-3); padding: 0 2px; margin-inline-start: 2px;
+  font: var(--am-fs-small)/1 var(--font-sans); border-radius: var(--radius); cursor: pointer;
+  user-select: none; -webkit-user-select: none; opacity: .75;
+}
+.am-quote-chip:hover .am-quote-remove, .am-quote-chip.is-selected .am-quote-remove, .am-quote-remove:focus-visible { opacity: 1; color: var(--ink); }
+.am-quote-remove:hover { color: var(--err); }
+.am-quote-pop {
+  position: fixed; z-index: 45; padding: 2px; background: var(--paper); border: 1px solid var(--line-2);
+  border-radius: calc(var(--radius) + 4px); box-shadow: 0 6px 20px rgba(0, 0, 0, .14);
+}
+.am-quote-pop[hidden] { display: none; }
+.am-quote-pop-btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 0; border-radius: calc(var(--radius) + 2px);
+  background: transparent; color: var(--ink); font: var(--am-fs-small)/1.2 var(--font-sans); font-weight: 500; cursor: pointer; white-space: nowrap;
+}
+.am-quote-pop-btn svg { color: var(--accent); flex: none; }
+.am-quote-pop-btn:hover, .am-quote-pop-btn:focus-visible { background: var(--fill); outline: none; }
+.am-rv-qmark { color: var(--accent); margin-inline-end: 2px; }
 .am-comment-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .am-comment-actions[hidden] { display: none; }
 .am-comment-status { font-size: var(--am-fs-small); color: var(--ink-3); }
@@ -660,7 +695,7 @@ body.am-has-reply-bar { padding-block-end: 72px; }
 .am-colophon a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 
 @media print {
-  .am-toolbar, .am-diagram-expand, .am-lightbox, .am-code-copy, .am-toc, .am-comment-btn, .am-comment, .am-reply, .am-reply-bar { display: none !important; }
+  .am-toolbar, .am-diagram-expand, .am-lightbox, .am-code-copy, .am-toc, .am-comment-btn, .am-comment, .am-reply, .am-reply-bar, .am-quote-pop, .am-quote-remove { display: none !important; }
   .am-btn--export, .am-export { display: none !important; }
   .am-bar-fit .am-head::before { display: none; }
   body { background: var(--paper); }

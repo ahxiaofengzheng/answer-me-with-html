@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { buildViewerHtml } from '../src/mcp-viewer/build.js';
-import { createMountScope, extractPageParts } from '../src/mcp-viewer/mount.js';
+import { createMountScope, extractPageParts, clearMountedPage } from '../src/mcp-viewer/mount.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -94,4 +94,19 @@ test('extractPageParts: copies html root attributes, inline styles, and body ele
   assert.deepEqual(parts.rootAttrs, { lang: 'zh-CN', 'data-theme': 'blueprint', 'data-mode': 'dark', 'data-style': '80' });
   assert.equal(parts.css, 'body{color:red}');
   assert.deepEqual(parts.bodyNodes, [fakeMain]);
+});
+
+test('clearMountedPage: removes quote popover alongside reply and remark overlays', () => {
+  let removed = [];
+  const overlay = (sel) => ({ remove() { removed.push(sel); } });
+  const fakeDoc = {
+    querySelectorAll(sel) {
+      assert.match(sel, /\.am-quote-pop/);
+      return [overlay('quote-pop')];
+    },
+    body: { className: 'x', style: { cssText: 'x' } },
+    documentElement: { removeAttribute() {}, classList: { remove() {} }, style: { removeProperty() {} } },
+  };
+  clearMountedPage({ win: {}, doc: fakeDoc, mount: { replaceChildren() {} }, styleEl: { textContent: '' } });
+  assert.deepEqual(removed, ['quote-pop']);
 });

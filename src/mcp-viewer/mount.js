@@ -2,7 +2,7 @@
 // Ensures repeated tool-result updates (am_render in patch mode) leave zero leaked listeners, timers, or observers.
 
 const PAGE_ROOT_ATTRS = ['lang', 'dir', 'data-theme', 'data-mode', 'data-style', 'data-scale', 'data-resize'];
-const BODY_OVERLAY_SELECTORS = 'dialog.am-reply, .am-reply-bar, .am-remark-pop, .am-image-lightbox, .am-closing';
+const BODY_OVERLAY_SELECTORS = 'dialog.am-reply, .am-reply-bar, .am-remark-pop, .am-quote-pop, .am-image-lightbox, .am-closing';
 
 export function extractPageParts(html, parser = new DOMParser()) {
   const doc = parser.parseFromString(String(html), 'text/html');

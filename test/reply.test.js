@@ -324,9 +324,25 @@ test('runtime: page script embeds pending helpers, quote helpers, MCP bridge, pe
   assert.match(RUNTIME_JS, /__amMcp/);
   assert.match(RUNTIME_JS, /am-comment-actions/);
   assert.match(RUNTIME_JS, /am-btn--send-one/);
+  assert.match(RUNTIME_JS, /am-quote-pop/);
+  assert.match(RUNTIME_JS, /am-comment-input/);
   assert.match(RUNTIME_JS, /id:\s*key/);
   const { html } = renderDoc('## A\nText.\n');
+  const uiData = JSON.parse(html.match(/data-am="reply" data-ui="([^"]*)"/)[1].replace(/&quot;/g, '"'));
+  assert.equal(uiData.quote, en.ui.reply.quote);
+  assert.equal(uiData.removeQuote, en.ui.reply.removeQuote);
   assert.match(html, /\.am-comment-actions\b/);
   assert.match(html, /\.am-comment-status\b/);
   assert.match(html, /\.am-btn--send-one\b/);
+  assert.match(html, /\.am-comment-input\b/);
+  assert.match(html, /\.am-quote-chip\b/);
+  assert.match(html, /\.am-quote-pop\b/);
+  assert.match(html, /\.am-rv-qmark\b/);
+});
+
+test('runtime: sibling guards ignore contenteditable comment editors and quote popover', () => {
+  assert.match(RUNTIME_JS, /\.am-quote-pop/);
+  const remarkPart = RUNTIME_JS.slice(RUNTIME_JS.indexOf('data-am="remark"'));
+  assert.match(remarkPart, /\.am-comment\b/);
+  assert.match(remarkPart, /\.am-quote-pop\b/);
 });

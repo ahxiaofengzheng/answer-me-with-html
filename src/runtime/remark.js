@@ -12,7 +12,7 @@
   // A $$ block on its own is a div; a $$ formula inside a sentence is a span of its paragraph.
   const BLOCK = 'main :is(h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,table,dd,dt,figure,div.am-math-block):not(.am-head *, .am-panel-head *, .am-toc *)';
   // A click on these does what it always did.
-  const LIVE = '.am-remark-pop, .am-toolbar, a, button, input, textarea, select, label';
+  const LIVE = '.am-remark-pop, .am-quote-pop, .am-comment, .am-toolbar, a, button, input, textarea, select, label, [contenteditable]';
   const blockAt = (target) => (target.closest(LIVE) ? null : target.closest(BLOCK));
 
   const WJ = new RegExp(String.fromCharCode(0x2060), 'g'); // word joiners of a right-to-left page (src/bidi.js); not part of the draft's text

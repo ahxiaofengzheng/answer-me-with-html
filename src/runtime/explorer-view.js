@@ -346,7 +346,7 @@ if (main) {
 
   document.addEventListener('keydown', (e) => {
     if (driving || !root.classList.contains('am-ex') || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
-    if (e.target.closest?.('input, textarea, select')) return;
+    if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
     if (e.key === 'Escape') {
       const to = escapeFrom && escapeTo(escapeFrom);
       if (to?.level) openLevel(to.level, { focus: true });
