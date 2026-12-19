@@ -165,6 +165,12 @@ code, pre, kbd { font-family: var(--font-mono); }
   border: 1px solid var(--line-2); border-radius: var(--radius); padding: 8px 10px; resize: vertical;
 }
 .am-comment textarea:focus-visible, .am-reply textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.am-comment-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.am-comment-actions[hidden] { display: none; }
+.am-comment-status { font-size: var(--am-fs-small); color: var(--ink-3); }
+.am-comment-status.is-sent { color: var(--ok); }
+.am-btn--send-one { font-size: var(--am-fs-small); padding: 4px 10px; }
+.am-btn--send-one:disabled { opacity: .5; cursor: default; }
 .am-btn--reply { color: var(--paper); background: var(--ink); border-color: var(--ink); }
 .am-btn--reply:hover { opacity: .88; }
 .am-reply {

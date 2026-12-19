@@ -314,3 +314,17 @@ test('computePending: tracks touched asks, untouched asks once per batch, and pe
   assert.deepEqual(third.decisions, [ask2Answered]);
   assert.equal(remarkSignature(r1), 'question\0why?');
 });
+
+test('runtime: page script embeds pending helpers, MCP bridge, per-panel send actions, and remark ids', () => {
+  assert.ok(RUNTIME_JS.includes('function computePending('));
+  assert.ok(RUNTIME_JS.includes('function markSentState('));
+  assert.ok(!/^export /m.test(RUNTIME_JS));
+  assert.match(RUNTIME_JS, /__amMcp/);
+  assert.match(RUNTIME_JS, /am-comment-actions/);
+  assert.match(RUNTIME_JS, /am-btn--send-one/);
+  assert.match(RUNTIME_JS, /id:\s*key/);
+  const { html } = renderDoc('## A\nText.\n');
+  assert.match(html, /\.am-comment-actions\b/);
+  assert.match(html, /\.am-comment-status\b/);
+  assert.match(html, /\.am-btn--send-one\b/);
+});

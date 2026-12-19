@@ -9,9 +9,9 @@ export { unexport };
 const unimport = (code) => code.replace(/^import \{[^}]*\} from '\.\/[\w-]+\.js';\r?\n/gm, '');
 
 export function composeRuntime(read) {
-  const scripts = `${read('page.js')}(() => {\n${unexport(read('reply-text.js'))}\n${unexport(read('rtl-letter.js'))}\n${unimport(unexport(read('reply-view.js')))}\n${read('reply.js')}})();\n(() => {\n${unexport(read('remark-text.js'))}\n${read('remark.js')}})();\n(() => {\n${unexport(read('layout-plan.js'))}\n${read('layout-dom.js')}})();\n${read('outline.js')}\n${read('export-menu.js')}`;
-  // math-text.js is read by the reply script and by the remark script, so it sits around both.
-  return `(() => {\n${unexport(read('math-text.js'))}\n${scripts}})();\n`;
+  const scripts = `${read('page.js')}(() => {\n${unexport(read('reply-text.js'))}\n${unexport(read('reply-pending.js'))}\n${unexport(read('rtl-letter.js'))}\n${unimport(unexport(read('reply-view.js')))}\n${read('reply.js')}})();\n(() => {\n${unexport(read('remark-text.js'))}\n${read('remark.js')}})();\n(() => {\n${unexport(read('layout-plan.js'))}\n${read('layout-dom.js')}})();\n${read('outline.js')}\n${read('export-menu.js')}`;
+  // math-text.js and state-sync.js are shared by the reply and remark scripts, so they sit around both.
+  return `(() => {\n${unexport(read('math-text.js'))}\n${read('state-sync.js')}\n${scripts}})();\n`;
 }
 
 // The explorer page script: the keys inside a step's details, then the explorer view (explorer-math.js, explorer-canvas.js and explorer-view.js

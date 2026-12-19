@@ -1,51 +1,17 @@
 // Answer on the page: every panel gets a Comment box, and the Reply button collects the ask answers, the comments and the remarks
-// into one Markdown reply (replyText) to copy back to the agent. Answers and comments stay in localStorage across reloads.
+// into one Markdown reply (replyText) to copy back to the agent, or send directly via window.__amMcp inside an MCP App host.
+// Answers, comments and sent snapshots stay in localStorage, serve-state, or MCP server state across reloads.
 // The remark script (remark.js) adds the blocks the reader marked, through window.__amRemarkData, and tells this script about a change
 // with an "am-remark-change" event on the document.
 // The Reply sheet shows the reply drawn (replyViewHtml) with the Markdown that Copy copies under a fold. Once the reader has given any
-// input, a bar at the bottom of the page shows the counts and copies the reply in one click, so there is no trip to the top-right button.
+// input, a bar at the bottom of the page shows the counts and sends/copies the reply in one click, so there is no trip to the top-right button.
 const replyBtn = document.querySelector('[data-am="reply"]');
 const COMMENT_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>';
 if (replyBtn) {
   const ui = JSON.parse(replyBtn.dataset.ui);
-  const storeKey = `am-reply:${location.pathname}`;
-  // A page served by `am serve` runs without localStorage and the phone may discard its tab, so it keeps the answers on the
-  // server: data-am-save names the write route and data-am-state carries what the server already holds for this page version.
-  const serve = (() => {
-    const { amSave: save, amState: state } = document.body?.dataset ?? {};
-    if (!save) return null;
-    try {
-      return { save, restored: state ? JSON.parse(state) : null };
-    } catch {
-      return { save, restored: null };
-    }
-  })();
-  let saveTimer = null;
-  let pendingPatch = null;
-  const sendSave = (patch) => {
-    fetch(serve.save, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch), keepalive: true })
-      .catch(() => {}); // a page that cannot reach the server keeps its state until it closes, as before
-  };
-  // Typing must not put one request per keystroke on the server; localStorage is written at once, the network follows.
-  const saveSoon = (patch) => {
-    clearTimeout(saveTimer);
-    pendingPatch = patch;
-    saveTimer = setTimeout(() => {
-      pendingPatch = null;
-      sendSave(patch);
-    }, 400);
-  };
-  // A hidden or closing page sends the change it still holds, before the timer can run.
-  const flushSave = () => {
-    if (!pendingPatch) return;
-    clearTimeout(saveTimer);
-    sendSave(pendingPatch);
-    pendingPatch = null;
-  };
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushSave();
-  });
-  window.addEventListener('pagehide', flushSave);
+  const sync = createStateSync({ storeKey: `am-reply:${location.pathname}`, section: 'reply' });
+  const mcp = sync.mcp;
+  const canSend = Boolean(mcp?.canSend);
   // A preview may draw a mock panel; it gets no comment box and cannot shadow the real panel's id.
   const panels = [...document.querySelectorAll('.am-panel')].filter((panel) => !panel.closest('.am-ask-preview'));
   // An ask inside a preview is part of the drawing, not a decision of the page.
@@ -58,31 +24,16 @@ if (replyBtn) {
   const keyOf = (ask) => textOf(ask.querySelector('legend')) ?? ask.dataset.ask;
   const touched = new Set();
   const boxes = new Map();
+  const panelSyncs = [];
   // The bar is built below with the sheet; the handlers that change the counts only call this.
   let refreshBar = () => {};
   // The textarea a failed copy keeps selected, so the reader can still use the keyboard shortcut.
   let stuck = null;
 
-  const load = () => {
-    if (serve?.restored?.reply) return serve.restored.reply;
-    try {
-      return JSON.parse(localStorage.getItem(storeKey)) || {};
-    } catch {
-      return {};
-    }
-  };
-  const save = () => {
-    const state = {
-      asks: Object.fromEntries(asks.map((a) => [keyOf(a), { picked: picked(a), touched: touched.has(a) }])),
-      comments: Object.fromEntries([...boxes].map(([id, box]) => [id, box.value]).filter(([, text]) => text.trim())),
-    };
-    try {
-      localStorage.setItem(storeKey, JSON.stringify(state));
-    } catch {
-      // Storage may be off (private window, file:// policy); answers then last until the page closes.
-    }
-    if (serve) saveSoon({ reply: state });
-  };
+  const saved = sync.load() || {};
+  let sent = normalizeSent(mcp?.restored?.sent ?? saved.sent);
+  let sendingAll = false;
+
   // A preview can hold a mock form; those controls are a picture, not the reader's answer.
   const inputsOf = (ask) => [...ask.querySelectorAll('input')].filter((i) => !i.closest('.am-ask-preview'));
   const picked = (ask) => inputsOf(ask).filter((i) => i.checked).map((i) => i.value);
@@ -91,7 +42,15 @@ if (replyBtn) {
     return { id: panel?.id.replace(/^panel-/, '') ?? '', title: textOf(panel?.querySelector('.am-panel-head h2')) ?? '' };
   };
 
-  const saved = load();
+  const save = ({ immediate = false } = {}) => {
+    const state = {
+      asks: Object.fromEntries(asks.map((a) => [keyOf(a), { picked: picked(a), touched: touched.has(a) }])),
+      comments: Object.fromEntries([...boxes].map(([id, box]) => [id, box.value]).filter(([, text]) => text.trim())),
+    };
+    sync.saveLocal(mcp ? { ...state, sent } : state);
+    sync.saveRemote(mcp ? { reply: state, sent } : { reply: state }, { immediate });
+  };
+
   for (const ask of asks) {
     const inputs = inputsOf(ask);
     const state = saved.asks?.[keyOf(ask)];
@@ -123,53 +82,7 @@ if (replyBtn) {
     });
   }
 
-  for (const panel of panels) {
-    const id = panel.id.replace(/^panel-/, '');
-    // An icon only: narrow panels have no room for a word next to the title.
-    const btn = Object.assign(document.createElement('button'), { type: 'button', className: 'am-comment-btn', title: ui.comment, innerHTML: COMMENT_ICON });
-    btn.setAttribute('aria-label', `${ui.comment} ${id}`);
-    btn.setAttribute('aria-expanded', 'false');
-    const wrap = Object.assign(document.createElement('div'), { className: 'am-comment', hidden: true });
-    const box = Object.assign(document.createElement('textarea'), { rows: 3, placeholder: ui.commentHint, value: saved.comments?.[id] ?? '' });
-    box.setAttribute('aria-label', `${ui.comment} ${id}`);
-    wrap.append(box);
-    const show = (open) => {
-      wrap.hidden = !open;
-      btn.setAttribute('aria-expanded', String(open));
-    };
-    btn.addEventListener('click', () => {
-      show(wrap.hidden);
-      if (!wrap.hidden) box.focus();
-    });
-    box.addEventListener('input', () => {
-      btn.classList.toggle('am-comment-btn--on', Boolean(box.value.trim()));
-      save();
-      refreshBar();
-    });
-    btn.classList.toggle('am-comment-btn--on', Boolean(box.value.trim()));
-    if (ui.commentsOpen || box.value.trim()) show(true);
-    (panel.querySelector('.am-panel-head') ?? panel).append(btn);
-    panel.append(wrap);
-    boxes.set(id, box);
-  }
-
-  const sheet = document.createElement('dialog');
-  sheet.className = 'am-reply';
-  sheet.setAttribute('aria-label', ui.title);
-  sheet.innerHTML = '<div class="am-reply-head"><strong></strong><span></span></div><div class="am-reply-view" tabindex="0"></div><details class="am-reply-raw"><summary></summary><textarea readonly rows="10"></textarea></details><div class="am-reply-actions"><button type="button" class="am-btn" data-act="copy"></button><button type="button" class="am-btn" data-act="close"></button></div>';
-  sheet.querySelector('strong').textContent = ui.title;
-  sheet.querySelector('span').textContent = ui.hint;
-  sheet.querySelector('summary').textContent = ui.raw;
-  const view = sheet.querySelector('.am-reply-view');
-  const raw = sheet.querySelector('details');
-  const text = sheet.querySelector('textarea');
-  const copy = sheet.querySelector('[data-act="copy"]');
-  const close = sheet.querySelector('[data-act="close"]');
-  copy.textContent = ui.copy;
-  close.textContent = ui.close;
-  document.body.append(sheet);
-
-  const compose = () => {
+  const collectData = () => {
     const decisions = asks.map((ask) => ({
       panel: panelOf(ask).id,
       question: textOf(ask.querySelector('legend')) ?? '',
@@ -179,10 +92,122 @@ if (replyBtn) {
     }));
     const comments = [...boxes].map(([id, box]) => ({ panel: id, title: panelOf(box).title, text: box.value }));
     const remarks = window.__amRemarkData?.() ?? [];
-    const empty = !decisions.length && !comments.some((c) => c.text.trim()) && !remarks.length;
-    const title = textOf(document.querySelector('.am-head h1')) ?? document.title;
-    return empty ? '' : replyText({ title, decisions, comments, remarks, ui, rtl: document.documentElement.dir === 'rtl' });
+    return { decisions, comments, remarks };
   };
+
+  const formatReply = ({ decisions, comments, remarks }) => {
+    const title = textOf(document.querySelector('.am-head h1')) ?? document.title;
+    return replyText({ title, decisions, comments, remarks, ui, rtl: document.documentElement.dir === 'rtl' });
+  };
+
+  const compose = () => {
+    const { decisions, comments, remarks } = collectData();
+    const empty = !decisions.length && !comments.some((c) => c.text.trim()) && !remarks.length;
+    return empty ? '' : formatReply({ decisions, comments, remarks });
+  };
+
+  const composePending = () => {
+    const pending = computePending({ ...collectData(), sent });
+    return { pending, text: pending.hasPending ? formatReply(pending) : '' };
+  };
+
+  for (const panel of panels) {
+    const id = panel.id.replace(/^panel-/, '');
+    // An icon only: narrow panels have no room for a word next to the title.
+    const btn = Object.assign(document.createElement('button'), { type: 'button', className: 'am-comment-btn', title: ui.comment, innerHTML: COMMENT_ICON });
+    btn.setAttribute('aria-label', `${ui.comment} ${id}`);
+    btn.setAttribute('aria-expanded', 'false');
+    const wrap = Object.assign(document.createElement('div'), { className: 'am-comment', hidden: true });
+    const box = Object.assign(document.createElement('textarea'), { rows: 3, placeholder: ui.commentHint, value: saved.comments?.[id] ?? '' });
+    box.setAttribute('aria-label', `${ui.comment} ${id}`);
+    const actions = Object.assign(document.createElement('div'), { className: 'am-comment-actions', hidden: !canSend });
+    const status = Object.assign(document.createElement('span'), { className: 'am-comment-status' });
+    status.setAttribute('aria-live', 'polite');
+    const sendOne = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--send-one', textContent: ui.send });
+    actions.append(status, sendOne);
+    wrap.append(box, actions);
+
+    let sendingOne = false;
+    let failTimer = null;
+    const syncPanel = () => {
+      const hasText = Boolean(box.value.trim());
+      const isSent = hasText && box.value === (sent.comments[id] ?? '');
+      sendOne.disabled = sendingOne || !hasText || isSent;
+      status.textContent = isSent ? ui.sent : '';
+      status.classList.toggle('is-sent', isSent);
+    };
+    panelSyncs.push(syncPanel);
+
+    const show = (open) => {
+      wrap.hidden = !open;
+      btn.setAttribute('aria-expanded', String(open));
+    };
+    btn.addEventListener('click', () => {
+      show(wrap.hidden);
+      if (!wrap.hidden) box.focus();
+    });
+    box.addEventListener('input', () => {
+      if (!box.value.trim() && sent.comments[id]) delete sent.comments[id];
+      btn.classList.toggle('am-comment-btn--on', Boolean(box.value.trim()));
+      syncPanel();
+      save();
+      refreshBar();
+    });
+    box.addEventListener('keydown', (e) => {
+      if (canSend && e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing && !sendOne.disabled) {
+        e.preventDefault();
+        sendOne.click();
+      }
+    });
+    sendOne.addEventListener('click', async () => {
+      if (!canSend || sendingOne || !box.value.trim()) return;
+      clearTimeout(failTimer);
+      sendingOne = true;
+      sendOne.textContent = ui.sending;
+      syncPanel();
+      try {
+        const msg = formatReply({ decisions: [], comments: [{ panel: id, title: panelOf(box).title, text: box.value }], remarks: [] });
+        await mcp.sendMessage(msg);
+        sent = markSentState(sent, { comments: [{ panel: id, text: box.value }] });
+        save({ immediate: true });
+        sendOne.textContent = ui.send;
+      } catch {
+        sendOne.textContent = ui.sendFailed;
+        failTimer = setTimeout(() => { sendOne.textContent = ui.send; }, 2500);
+      } finally {
+        sendingOne = false;
+        syncPanel();
+        refreshBar();
+      }
+    });
+
+    btn.classList.toggle('am-comment-btn--on', Boolean(box.value.trim()));
+    syncPanel();
+    if (ui.commentsOpen || box.value.trim()) show(true);
+    (panel.querySelector('.am-panel-head') ?? panel).append(btn);
+    panel.append(wrap);
+    boxes.set(id, box);
+  }
+
+  const sheet = document.createElement('dialog');
+  sheet.className = 'am-reply';
+  sheet.setAttribute('aria-label', ui.title);
+  sheet.innerHTML = '<div class="am-reply-head"><strong></strong><span></span></div><div class="am-reply-view" tabindex="0"></div><details class="am-reply-raw"><summary></summary><textarea readonly rows="10"></textarea></details><div class="am-reply-actions"><button type="button" class="am-btn am-btn--reply" data-act="send-all"></button><button type="button" class="am-btn" data-act="copy"></button><button type="button" class="am-btn" data-act="close"></button></div>';
+  sheet.querySelector('strong').textContent = ui.title;
+  sheet.querySelector('span').textContent = canSend ? ui.hintMcp : ui.hint;
+  sheet.querySelector('summary').textContent = ui.raw;
+  const view = sheet.querySelector('.am-reply-view');
+  const raw = sheet.querySelector('details');
+  const text = sheet.querySelector('textarea');
+  const sendAll = sheet.querySelector('[data-act="send-all"]');
+  const copy = sheet.querySelector('[data-act="copy"]');
+  const close = sheet.querySelector('[data-act="close"]');
+  sendAll.textContent = ui.sendAll;
+  sendAll.hidden = !canSend;
+  if (!canSend) copy.className = 'am-btn am-btn--reply';
+  copy.textContent = ui.copy;
+  close.textContent = ui.close;
+  document.body.append(sheet);
 
   // The text goes through the clipboard API; a page the browser treats as insecure (file://) falls back to selecting a temporary
   // textarea, because the sheet's own textarea can sit inside a closed fold, where it cannot be selected.
@@ -222,17 +247,21 @@ if (replyBtn) {
   };
 
   const open = () => {
-    const reply = compose();
-    if (reply) view.innerHTML = replyViewHtml(reply);
+    const full = compose();
+    const pendingState = canSend ? composePending() : null;
+    const shown = canSend ? (pendingState.text || full) : full;
+    if (shown) view.innerHTML = replyViewHtml(shown);
     else view.textContent = ui.empty;
     view.scrollTop = 0;
-    text.value = reply;
+    text.value = shown;
     raw.open = false;
-    raw.hidden = !reply;
-    copy.disabled = !reply;
+    raw.hidden = !shown;
+    copy.disabled = !shown;
+    if (canSend) sendAll.disabled = sendingAll || !pendingState.pending.hasPending;
     if (sheet.showModal) sheet.showModal();
     else sheet.setAttribute('open', '');
-    (reply ? copy : close).focus();
+    if (canSend) (pendingState.pending.hasPending ? sendAll : (shown ? copy : close)).focus();
+    else (shown ? copy : close).focus();
   };
   replyBtn.addEventListener('click', open);
   close.addEventListener('click', () => (sheet.close ? sheet.close() : sheet.removeAttribute('open')));
@@ -246,14 +275,73 @@ if (replyBtn) {
   const summary = Object.assign(document.createElement('span'), { className: 'am-reply-bar-count' });
   summary.setAttribute('aria-live', 'polite');
   const preview = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn', textContent: ui.preview });
-  const barCopy = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--reply', textContent: ui.copy });
+  const barCopy = Object.assign(document.createElement('button'), { type: 'button', className: canSend ? 'am-btn' : 'am-btn am-btn--reply', textContent: ui.copy });
+  const barSend = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--reply', textContent: ui.sendAll, hidden: !canSend });
   preview.addEventListener('click', open);
-  barCopy.addEventListener('click', () => copyText(compose(), barCopy));
-  bar.append(summary, preview, barCopy);
+  barCopy.addEventListener('click', () => copyText(canSend ? (composePending().text || compose()) : compose(), barCopy));
+  bar.append(summary, preview, barCopy, barSend);
   document.body.append(bar);
+
+  let batchFailTimer = null;
+  const sendBatch = async (btn) => {
+    if (!canSend || sendingAll) return;
+    const { pending, text: msg } = composePending();
+    if (!pending.hasPending) return;
+    clearTimeout(batchFailTimer);
+    sendingAll = true;
+    btn.textContent = ui.sending;
+    barSend.disabled = true;
+    sendAll.disabled = true;
+    try {
+      await mcp.sendMessage(msg);
+      sent = markSentState(sent, pending);
+      save({ immediate: true });
+      for (const fn of panelSyncs) fn();
+      if (sheet.open) sheet.close ? sheet.close() : sheet.removeAttribute('open');
+      barSend.textContent = ui.sendAll;
+      sendAll.textContent = ui.sendAll;
+    } catch {
+      btn.textContent = ui.sendFailed;
+      batchFailTimer = setTimeout(() => {
+        barSend.textContent = ui.sendAll;
+        sendAll.textContent = ui.sendAll;
+      }, 2500);
+    } finally {
+      sendingAll = false;
+      refreshBar();
+    }
+  };
+  barSend.addEventListener('click', () => sendBatch(barSend));
+  sendAll.addEventListener('click', () => sendBatch(sendAll));
 
   // The bar shows only the counts that are above zero, and only once there is any input at all.
   refreshBar = () => {
+    if (canSend) {
+      const pending = computePending({ ...collectData(), sent });
+      const counts = {
+        answered: pending.decisions.filter((d) => d.touched).length,
+        comments: pending.comments.length,
+        remarks: pending.remarks.length,
+      };
+      const parts = Object.entries(counts).filter(([, n]) => n > 0).map(([kind, n]) => ui.count[kind].replace('{n}', n));
+      if (pending.hasPending) {
+        summary.textContent = parts.join(' · ');
+        barSend.hidden = false;
+        barSend.disabled = sendingAll;
+        bar.hidden = false;
+      } else if (pending.hasAny) {
+        summary.textContent = ui.allSent;
+        barSend.hidden = true;
+        bar.hidden = false;
+      } else {
+        summary.textContent = '';
+        barSend.hidden = true;
+        bar.hidden = true;
+      }
+      sendAll.disabled = sendingAll || !pending.hasPending;
+      document.body.classList.toggle('am-has-reply-bar', !bar.hidden);
+      return;
+    }
     const counts = {
       answered: touched.size,
       comments: [...boxes.values()].filter((box) => box.value.trim()).length,
