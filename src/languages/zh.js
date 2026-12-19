@@ -34,6 +34,8 @@ export default {
       confirmed: '确认了建议', untouched: '未作答，建议', was: '原为',
       typed: '以 ">" 开头的行是读者输入的文字。',
       raw: '查看将复制的文本', preview: '预览',
+      send: '发送', sendAll: '统一发送', sending: '发送中…', sent: '已发送 ✓', allSent: '已全部发送 ✓', sendFailed: '发送失败',
+      hintMcp: '直接发送到当前 Agent 对话，或复制 Markdown 文本。',
       count: { answered: '已作答 {n} 项', comments: '评论 {n} 条', remarks: '标注 {n} 处' },
     },
     closeAfter: { closing: '{n} 秒后关闭此标签页', keep: '保持打开', closeFailed: '回复已复制，现在可以关闭此标签页。' },

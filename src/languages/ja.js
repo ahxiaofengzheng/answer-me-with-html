@@ -40,6 +40,8 @@ export default {
       confirmed: '推奨を確認', untouched: '未回答、推奨', was: '変更前',
       typed: '「>」で始まる行は読者が入力した文字です。',
       raw: 'コピーされるテキストを表示', preview: 'プレビュー',
+      send: '送信', sendAll: 'まとめて送信', sending: '送信中…', sent: '送信済み ✓', allSent: 'すべて送信済み ✓', sendFailed: '送信失敗',
+      hintMcp: 'エージェントとの会話に直接送信するか、Markdown をコピーできます。',
       count: { answered: '回答済み {n} 件', comments: 'コメント {n} 件', remarks: '注記 {n} 件' },
     },
     closeAfter: { closing: '{n} 秒後にこのタブを閉じます', keep: '開いたままにする', closeFailed: '返信をコピーしました。このタブを閉じて構いません。' },

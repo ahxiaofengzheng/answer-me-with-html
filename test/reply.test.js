@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { renderDoc, RenderError } from '../src/render.js';
 import { renderVideo } from '../src/video/render.js';
 import { replyText } from '../src/runtime/reply-text.js';
+import { normalizeSent, remarkSignature, computePending, markSentState } from '../src/runtime/reply-pending.js';
 import { lintDoc } from '../src/lint/ste.js';
 import { parseDoc } from '../src/parse.js';
 import { RUNTIME_JS } from '../src/assets.js';
@@ -246,4 +247,70 @@ test('replyText: comments are quoted line by line; empty comments are left out',
     '_Lines that start with ">" are text the reader typed._',
     '',
   ].join('\n'));
+});
+
+test('reply: every language labels direct send actions and MCP hints', () => {
+  for (const { id, ui: labels } of LANGUAGES) {
+    for (const key of ['send', 'sendAll', 'sending', 'sent', 'allSent', 'sendFailed', 'hintMcp']) {
+      assert.equal(typeof labels.reply[key], 'string', `${id} reply.${key}`);
+      assert.ok(labels.reply[key].trim().length > 0, `${id} reply.${key} non-empty`);
+    }
+  }
+});
+
+test('computePending: single-panel send prevents duplicate in subsequent batch send until edited', () => {
+  const sent0 = normalizeSent(null);
+  const decisions = [];
+  const comments = [
+    { panel: 'A', title: 'Alpha', text: 'First note' },
+    { panel: 'B', title: 'Beta', text: 'Second note' },
+  ];
+  const afterOne = markSentState(sent0, { comments: [comments[0]] });
+  const batch = computePending({ decisions, comments, remarks: [], sent: afterOne });
+  assert.equal(batch.hasPending, true);
+  assert.equal(batch.hasAny, true);
+  assert.deepEqual(batch.comments, [comments[1]]);
+
+  const afterAll = markSentState(afterOne, batch);
+  const done = computePending({ decisions, comments, remarks: [], sent: afterAll });
+  assert.equal(done.hasPending, false);
+  assert.equal(done.hasAny, true);
+
+  const edited = [
+    { panel: 'A', title: 'Alpha', text: 'Edited note' },
+    comments[1],
+  ];
+  const resend = computePending({ decisions, comments: edited, remarks: [], sent: afterAll });
+  assert.equal(resend.hasPending, true);
+  assert.deepEqual(resend.comments, [edited[0]]);
+});
+
+test('computePending: tracks touched asks, untouched asks once per batch, and per-remark signatures', () => {
+  const ask1 = { panel: 'A', question: 'Cache?', picked: ['Redis'], suggested: ['Redis'], touched: true };
+  const ask2 = { panel: 'B', question: 'Retry?', picked: [], suggested: ['Yes'], touched: false };
+  const r1 = { id: 'A|p|one', panel: 'A', quote: 'one', kind: 'question', note: 'why?' };
+  const r2 = { id: 'B|p|two', panel: 'B', quote: 'two', kind: 'concern', note: 'risk' };
+
+  const none = computePending({ decisions: [ask2], comments: [], remarks: [], sent: normalizeSent() });
+  assert.equal(none.hasPending, false);
+  assert.equal(none.hasAny, false);
+
+  const first = computePending({ decisions: [ask1, ask2], comments: [], remarks: [r1], sent: normalizeSent() });
+  assert.equal(first.hasPending, true);
+  assert.deepEqual(first.decisions, [ask1, ask2]);
+  assert.deepEqual(first.remarks, [r1]);
+
+  const sent1 = markSentState(normalizeSent(), first);
+  const commentOnly = { panel: 'C', title: 'Config', text: 'Use env' };
+  const second = computePending({ decisions: [ask1, ask2], comments: [commentOnly], remarks: [r1, r2], sent: sent1 });
+  assert.equal(second.hasPending, true);
+  assert.deepEqual(second.decisions, []);
+  assert.deepEqual(second.comments, [commentOnly]);
+  assert.deepEqual(second.remarks, [r2]);
+
+  const ask2Answered = { ...ask2, picked: ['No'], touched: true };
+  const third = computePending({ decisions: [ask1, ask2Answered], comments: [commentOnly], remarks: [r1, r2], sent: markSentState(sent1, second) });
+  assert.equal(third.hasPending, true);
+  assert.deepEqual(third.decisions, [ask2Answered]);
+  assert.equal(remarkSignature(r1), 'question\0why?');
 });
