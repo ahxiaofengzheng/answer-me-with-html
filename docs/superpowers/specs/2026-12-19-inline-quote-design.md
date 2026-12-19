@@ -5,7 +5,7 @@
 Today, readers reviewing a rendered `answer-me-with-html` page (either directly in a browser via `file://` / `am serve` or inside the Antigravity MCP App viewer) can type panel comments inside `.am-comment`, but quoting specific text from a panel requires manual copy-and-paste with no visual distinction between quoted source snippets and the reader's own remarks.
 
 Adding **inline selection quoting** and **portable styled quote tokens** inside every panel's comment input box lets readers:
-1. Select any text inside a panel and click a floating **Quote** popover near the selection (or press `Ctrl+L` / `⌘L` when focused in the page) to insert the selection directly into that panel's comment input box.
+1. Select any text inside a panel and click a floating **Quote** popover near the selection to insert the selection directly into that panel's comment input box.
 2. See the quoted snippet inside the comment input box with its own distinctive visual format (blue `❝` quote icon + quoted text, matching Antigravity's composer quote look), clearly separated from their own typed feedback.
 3. Delete, copy, cut, and paste that quote token freely—including copying a quote from one panel's comment box and pasting it into **any** other panel's comment box (on the same page, another page, or via plain-text clipboard round-trips) while automatically recognizing and rendering it in the same quote format.
 4. Preserve full functionality when opened **directly in a standalone browser** (`file://` or `am serve`), as well as inside the **Antigravity MCP App viewer** (`ui://answer-me-with-html/viewer.html`).
@@ -42,7 +42,7 @@ Each panel's `.am-comment` uses a `contenteditable="true"` `.am-comment-input` c
 Panel Selection (mouseup / keyup / debounced selectionchange)
    │
    ▼  (inside real .am-panel, outside .am-comment & controls)
-Floating Popover (.am-quote-pop) ──[click or Ctrl/Cmd+L]──► Open target .am-comment
+Floating Popover (.am-quote-pop) ──[click]───────────────► Open target .am-comment
                                                                   │
                                                                   ▼
                                                         Insert .am-quote-chip
@@ -105,19 +105,16 @@ Pure ES module (tested directly in Node, inlined into `RUNTIME_JS` and `virtual:
   - Appended once to `document.body`, with `data-export-skip=""` and `hidden = true`.
   - Contains `<button type="button" class="am-quote-pop-btn">` with:
     - Accent quote SVG (`❝`)
-    - Label `<span>` = `ui.quote`
-    - Shortcut hint `<kbd>` = Apple `? '⌘L' : 'Ctrl+L'`
+    - Label `<span>` = `ui.quote` (click-only, with **no** global shortcut key bound and no `<kbd>` hint, avoiding shortcut conflicts with Antigravity's `Ctrl+L` or browser address bar `Ctrl+L`).
   - **Mouse/touch/keyboard triggers:**
     - `pointerdown` / `mousedown` on `.am-quote-pop`: `e.preventDefault()` so the browser does NOT collapse the selection before `click` runs.
     - `document.addEventListener('mouseup', scheduleShow)` & `keyup` (when Shift or selection changes) & `selectionchange` (debounced 120ms when pointer is not down, so keyboard / touch / long-press selection handles work smoothly without flickering during mouse drag).
     - `document.addEventListener('pointerdown', (e) => { if (!pop.contains(e.target)) hidePop(); })`.
-    - `window.addEventListener('scroll', hidePop, { passive: true })` / `document.addEventListener('scroll', hidePop, { capture: true, passive: true })` (if scrolling outside, hides popover cleanly so it never floats detached; or repositions? Hiding on scroll or repositioning while selection remains visible — repositioning via `requestAnimationFrame` if still in viewport and hiding if scrolled out of viewport is smooth, or hiding on scroll and re-checking is simplest and matches standard popovers!). Let's reposition while selection rect is inside `[0, innerHeight]`, and hide if off-screen.
-    - `document.addEventListener('keydown', ...)`:
-      - `Escape` hides `.am-quote-pop`.
-      - `(e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l'` when `.am-quote-pop` is active (or a valid panel selection exists) and focus is NOT inside `input, textarea, select, [contenteditable]`: calls `e.preventDefault()` and runs the Quote insertion!
+    - `window.addEventListener('scroll', hidePop, { passive: true })` / `document.addEventListener('scroll', hidePop, { capture: true, passive: true })` (repositioning via `requestAnimationFrame` while the selection remains inside the viewport, or hiding if scrolled off-screen).
+    - `document.addEventListener('keydown', ...)`: `Escape` hides `.am-quote-pop`. No global shortcut key is bound for quoting.
   - **Placement:**
     - Uses `range.getClientRects()` (falling back to `range.getBoundingClientRect()`). Anchors near the last non-empty client rect (like Figure 1, near the end of the selection), preferring just below (`rect.bottom + 6`) or flipping above (`rect.top - popHeight - 6`) when near the bottom edge of the viewport, clamped to `[8, innerWidth - popWidth - 8]`.
-  - **Action on click / shortcut:**
+  - **Action on click:**
     - Calls `show(true)` on the target panel's `.am-comment` wrap.
     - Calls `editor.insertQuote(text)` and clears the page text selection (`sel.removeAllRanges()`), hiding `.am-quote-pop`.
     - Moves focus to the panel's `.am-comment-input` right after the inserted quote chip (scrolling into view smoothly if off-screen).
@@ -194,7 +191,7 @@ Add `quote` and `removeQuote` under `ui.reply` in all 6 language files:
 - `tr.js`: `quote: 'Alıntı'`, `removeQuote: 'Alıntıyı kaldır'`
 
 ### 4.6 CSS & Theme Compatibility (`src/themes/base.css`, `src/themes/rtl.css`)
-- Style `.am-comment-input`, `.am-quote-chip`, `.am-quote-icon`, `.am-quote-text`, `.am-quote-remove`, `.am-quote-pop`, `.am-quote-pop-btn`, `.am-quote-kbd`, `.am-rv-qmark` in `src/themes/base.css` using ONLY existing CSS variables (`--paper`, `--ink`, `--ink-2`, `--ink-3`, `--line-2`, `--fill`, `--accent`, `--accent-bg`, `--radius`, `--am-fs-text`, `--am-fs-small`, `--font-sans`, `--font-mono`).
+- Style `.am-comment-input`, `.am-quote-chip`, `.am-quote-icon`, `.am-quote-text`, `.am-quote-remove`, `.am-quote-pop`, `.am-quote-pop-btn`, `.am-rv-qmark` in `src/themes/base.css` using ONLY existing CSS variables (`--paper`, `--ink`, `--ink-2`, `--ink-3`, `--line-2`, `--fill`, `--accent`, `--accent-bg`, `--radius`, `--am-fs-text`, `--am-fs-small`, `--font-sans`, `--font-mono`).
 - Hide `.am-quote-pop` and `.am-quote-remove` in `@media print` and mark `.am-quote-pop` with `data-export-skip=""`.
 - Keep `.am-comment textarea` rules alongside `.am-comment-input` for safety, and preserve `THEME_SELECTORS` (`src/themes/selectors.js`).
 
@@ -213,8 +210,7 @@ Add `quote` and `removeQuote` under `ui.reply` in all 6 language files:
    - `test/language.test.js`, `test/languages-registry.test.js`, `test/page-format.test.js`, `test/theme-files.test.js`, `test/csp.test.js`, `test/mcp-viewer.test.js`, `test/install.test.js`.
 2. **Browser E2E Tests (`test/reply-browser.test.js`, run with `AM_E2E=1`):**
    - **Standalone HTML (`file://`)**:
-     - Select text in Panel A -> verify `.am-quote-pop` appears near selection -> click Quote -> opens Panel A comment box, inserts `.am-quote-chip` with blue `❝` and selected text, focuses editor.
-     - Test `Ctrl+L` shortcut on selection in Panel B -> inserts quote chip into Panel B.
+     - Select text in Panel A -> verify `.am-quote-pop` appears near selection -> click Quote -> opens Panel A comment box, inserts `.am-quote-chip` with blue `❝` and selected text, focuses editor; pressing `Ctrl+L` does not hijack focus or double-quote.
      - Test math formula selection -> quotes `$...$` TeX verbatim.
      - Test delete (`×` button, click chip + `Backspace`, caret after chip + `Backspace`).
      - Test real `Copy` (`Ctrl+C`) and `Cut` (`Ctrl+X`) of a quote chip (alone and mixed with typed text) from Panel A -> `Paste` (`Ctrl+V`) into Panel C -> Panel C recognizes and renders `.am-quote-chip` + text; `Cut` removes from Panel A.
