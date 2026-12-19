@@ -6,9 +6,11 @@ import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connect, devtoolsUrl, findChrome } from '../src/video/export.js';
 import { startServer, pageLink, pageToken } from '../src/serve.js';
+import { getMcpViewerHtml } from '../src/mcp-viewer/asset.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CHROME = findChrome();
@@ -579,5 +581,186 @@ test('reply: a malformed saved answer does not break a served page', { skip: SKI
     assert.equal(await evaluate('document.querySelector("input[value=Memcached]").checked'), false, 'the bad answer is ignored');
   } finally {
     await srv.close();
+  }
+});
+
+test('mcp viewer: per-panel send, batch send-all deduplication, edit-after-send, and patch remount', { skip: SKIP }, async () => {
+  const mcpDir = join(tmp, 'mcp-e2e');
+  mkdirSync(mcpDir, { recursive: true });
+  const initialFile = join(mcpDir, 'initial.html');
+  execFileSync(process.execPath, [join(ROOT, 'bin/am.js'), 'render', join(tmp, 'd.md'), '-o', initialFile, '--no-open'], {
+    env: { ...process.env, AM_NO_UPDATE_CHECK: '1', AM_HOME: mcpDir }, stdio: 'pipe',
+  });
+  const initialHtml = readFileSync(initialFile, 'utf8');
+  execFileSync(process.execPath, [join(ROOT, 'bin/am.js'), 'patch', initialFile, '--panel', 'C', '--no-open'], {
+    input: 'Patched panel C guidance for rollback readiness.\n',
+    env: { ...process.env, AM_NO_UPDATE_CHECK: '1', AM_HOME: mcpDir },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const patchedHtml = readFileSync(initialFile, 'utf8');
+  const viewerHtml = await getMcpViewerHtml();
+
+  const hostHtml = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Mock MCP Host</title></head>
+<body>
+<iframe id="am-frame" src="/viewer.html" style="width:1280px;height:900px;border:0"></iframe>
+<script>
+window.__mcpLog = { initialized: false, messages: [], toolCalls: [], state: {} };
+const frame = document.getElementById('am-frame');
+window.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.jsonrpc !== '2.0') return;
+  if (msg.method === 'ui/initialize') {
+    ev.source.postMessage({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: '2026-01-26',
+        hostInfo: { name: 'mock-antigravity', version: '1.0.0' },
+        hostCapabilities: { message: { text: {} }, openLinks: {}, serverTools: {} },
+        hostContext: { theme: 'light' },
+      },
+    }, '*');
+    return;
+  }
+  if (msg.method === 'ui/notifications/initialized') {
+    window.__mcpLog.initialized = true;
+    return;
+  }
+  if (msg.method === 'ui/message') {
+    window.__mcpLog.messages.push(msg.params.content.map((c) => c.text).join('\\n'));
+    ev.source.postMessage({ jsonrpc: '2.0', id: msg.id, result: {} }, '*');
+    return;
+  }
+  if (msg.method === 'tools/call') {
+    window.__mcpLog.toolCalls.push(msg.params);
+    if (msg.params.name === 'am_app_save_state') {
+      Object.assign(window.__mcpLog.state, msg.params.arguments.patch);
+      ev.source.postMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { content: [{ type: 'text', text: 'Saved state.' }], structuredContent: { pageId: msg.params.arguments.pageId, state: window.__mcpLog.state } },
+      }, '*');
+      return;
+    }
+    ev.source.postMessage({ jsonrpc: '2.0', id: msg.id, result: { content: [], structuredContent: {} } }, '*');
+  }
+});
+window.__pushToolResult = (structuredContent) => {
+  frame.contentWindow.postMessage({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: { content: [{ type: 'text', text: 'Rendered' }], structuredContent },
+  }, '*');
+};
+</script>
+</body>
+</html>`;
+
+  const server = createServer((req, res) => {
+    if (req.url === '/viewer.html') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(viewerHtml);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(hostHtml);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+
+  const until = async (expr) => {
+    for (let i = 0; i < 60; i += 1) {
+      if (await evaluate(expr)) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  };
+  const inFrame = (body) => `(() => { const doc = document.getElementById('am-frame').contentDocument; ${body} })()`;
+
+  try {
+    const loaded = cdp.once('Page.loadEventFired');
+    await send('Page.navigate', { url: `http://127.0.0.1:${port}/host.html` });
+    await loaded;
+    assert.ok(await until('window.__mcpLog.initialized'), 'viewer completed MCP App handshake');
+
+    await send('Runtime.evaluate', {
+      expression: `window.__pushToolResult(${JSON.stringify({
+        pageId: 'e2e-page',
+        title: 'Cache for the session store',
+        fileName: 'e2e-page.html',
+        filePath: initialFile,
+        html: initialHtml,
+        state: {},
+      })})`,
+      returnByValue: true,
+    });
+    assert.ok(await until(inFrame('return doc.querySelectorAll(".am-btn--send-one").length >= 4;')), 'mounted interactive page');
+
+    // Step 1: Per-panel Send from panel A.
+    await evaluate(inFrame(`
+      doc.querySelector('#panel-A .am-comment-btn').click();
+      const box = doc.querySelector('#panel-A .am-comment textarea');
+      box.value = 'Keep Redis Cluster.';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      doc.querySelector('#panel-A .am-btn--send-one').click();
+    `));
+    assert.ok(await until('window.__mcpLog.messages.length === 1'), 'sent single panel comment');
+    const msg1 = await evaluate('window.__mcpLog.messages[0]');
+    assert.match(msg1, /^# Re: Cache for the session store/);
+    assert.ok(msg1.includes('Keep Redis Cluster.'));
+    assert.doesNotMatch(msg1, /## Decisions/);
+    assert.ok(await until(inFrame('return doc.querySelector("#panel-A .am-comment-status").textContent === "Sent ✓" && doc.querySelector("#panel-A .am-btn--send-one").disabled === true;')));
+    assert.ok(await until('window.__mcpLog.state?.sent?.comments?.A === "Keep Redis Cluster."'), 'sent checkpoint persisted via am_app_save_state');
+
+    // Step 2: Decide ask in panel A, comment in panel C, mark a block, then click bottom Send all (must not re-send panel A comment).
+    await evaluate(inFrame(`
+      doc.querySelector('#panel-A input[value="Memcached"]').click();
+      doc.querySelector('#panel-C .am-comment-btn').click();
+      const boxC = doc.querySelector('#panel-C .am-comment textarea');
+      boxC.value = 'Check retry backoff.';
+      boxC.dispatchEvent(new Event('input', { bubbles: true }));
+      doc.querySelector('.am-reply-bar .am-btn--reply').click();
+    `));
+    assert.ok(await until('window.__mcpLog.messages.length === 2'), 'batch Send all fired');
+    const msg2 = await evaluate('window.__mcpLog.messages[1]');
+    assert.ok(msg2.includes('Memcached'));
+    assert.ok(msg2.includes('Check retry backoff.'));
+    assert.equal(msg2.includes('Keep Redis Cluster.'), false, 'already sent panel A comment must not be duplicated');
+    assert.ok(await until(inFrame('return doc.querySelector(".am-reply-bar-count").textContent === "All sent ✓" && doc.querySelector(".am-reply-bar .am-btn--reply").hidden === true;')));
+
+    // Step 3: Edit panel A comment after sending -> re-enables Send and clears Sent status; Send all sends only the updated panel A comment.
+    await evaluate(inFrame(`
+      const boxA = doc.querySelector('#panel-A .am-comment textarea');
+      boxA.value = 'Keep Redis Cluster with sentinel.';
+      boxA.dispatchEvent(new Event('input', { bubbles: true }));
+    `));
+    assert.ok(await until(inFrame('return doc.querySelector("#panel-A .am-btn--send-one").disabled === false && doc.querySelector("#panel-A .am-comment-status").textContent === "";')));
+    await evaluate(inFrame('doc.querySelector(".am-reply-bar .am-btn--reply").click();'));
+    assert.ok(await until('window.__mcpLog.messages.length === 3'));
+    const msg3 = await evaluate('window.__mcpLog.messages[2]');
+    assert.ok(msg3.includes('Keep Redis Cluster with sentinel.'));
+    assert.equal(msg3.includes('Check retry backoff.'), false, 'panel C comment already sent');
+
+    // Step 4: Patch remount with preserved host state, then send from panel D once (verifies mount scope disposes old listeners).
+    await evaluate('window.__pushToolResult({ pageId: "e2e-page", title: "Cache for the session store", fileName: "e2e-page.html", filePath: ' + JSON.stringify(initialFile) + ', html: ' + JSON.stringify(patchedHtml) + ', state: JSON.parse(JSON.stringify(window.__mcpLog.state)) })');
+    assert.ok(await until(inFrame('return doc.body.textContent.includes("Patched panel C guidance for rollback readiness.");')), 'patched body mounted');
+    assert.ok(await until(inFrame('return doc.querySelector("#panel-A .am-comment textarea").value === "Keep Redis Cluster with sentinel." && doc.querySelector("#panel-A .am-comment-status").textContent === "Sent ✓" && doc.querySelector("#panel-C .am-comment textarea").value === "Check retry backoff.";')), 'saved comments and sent status survived patch remount');
+
+    await evaluate(inFrame(`
+      doc.querySelector('#panel-D .am-comment-btn').click();
+      const boxD = doc.querySelector('#panel-D .am-comment textarea');
+      boxD.value = 'Ship Thursday morning.';
+      boxD.dispatchEvent(new Event('input', { bubbles: true }));
+      doc.querySelector('#panel-D .am-btn--send-one').click();
+    `));
+    assert.ok(await until('window.__mcpLog.messages.length === 4'));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(await evaluate('window.__mcpLog.messages.length'), 4, 'remount must not leave duplicate listeners');
+    const msg4 = await evaluate('window.__mcpLog.messages[3]');
+    assert.ok(msg4.includes('Ship Thursday morning.'));
+  } finally {
+    await new Promise((r) => server.close(r));
   }
 });
