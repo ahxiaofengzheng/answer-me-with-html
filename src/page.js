@@ -60,6 +60,12 @@ export function readPage(html) {
   };
 }
 
+// Read the page title without exposing root HTML parsing outside src/page.js.
+export function readPageTitle(html) {
+  const m = String(html).match(/<title>([\s\S]*?)<\/title>/i);
+  return m ? unescapeHtml(m[1]).trim() : '';
+}
+
 function readScale(raw) {
   const n = Number(raw);
   return Number.isFinite(n) && n >= SCALE.min && n <= SCALE.max ? n : 1;

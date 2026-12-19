@@ -1,13 +1,13 @@
 // am CLI: render / patch / video / export / lint / theme / list / help. main() takes injected streams and environment variables, for testing.
 
 import { parseArgs } from 'node:util';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, statSync, chmodSync, openSync, closeSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, statSync } from 'node:fs';
 import { VERSION } from './assets.js';
-import { join, resolve, relative, isAbsolute, dirname, basename, extname, sep } from 'node:path';
+import { join, resolve, dirname, basename, extname } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { renderDoc, RenderError, LintError } from './render.js';
-import { parseDoc, ParseError, DraftErrors, CHOICES, VOICES, frontmatterValue } from './parse.js';
+import { parseDoc, ParseError, CHOICES, VOICES } from './parse.js';
 import { lintDoc, formatWarning } from './lint/ste.js';
 import { resolveLanguage } from './language.js';
 import { COMPONENTS } from './components/index.js';
@@ -24,8 +24,8 @@ import { exportPage, isHtmlPage } from './export.js';
 import { afterRender, clean, usage, mb, CLEAN } from './housekeeping.js';
 import { runUpdateCheck, pageUpdate } from './update.js';
 import { amHome, pagesDir, readConfig, setConfig, resetConfig, configChoices, CONFIG_KEYS, ConfigError } from './config.js';
-import { ensureHome, tempHome, checkedTempHome, UnsafeTempHome } from './home.js';
-import { hasCommand, renameOver, isDenied } from './sys.js';
+import { ensureHome, tempHome, checkedTempHome } from './home.js';
+import { hasCommand, isDenied } from './sys.js';
 import { loadMath } from './math-load.js';
 import { replacePanel, PatchError } from './patch.js';
 import { readState } from './state.js';
@@ -35,8 +35,27 @@ import { readEmbeddedCode, MAX_CODE_LINES, LONG_CODE_LINES } from './code.js';
 import { languageIds } from './languages/registry.js';
 import { runServe, serveLink, DEFAULT_PORT } from './serve.js';
 import { EXPLORER_HELP } from './explorer.js';
-
-const MAX_LISTED_WARNINGS = 20;
+import {
+  MAX_LISTED_WARNINGS,
+  count,
+  themeWarnings,
+  loadConfig,
+  nameSource,
+  draftName,
+  slug,
+  stamp,
+  outputPath,
+  writePage,
+  savePage,
+  removeEarlier,
+  pagePath,
+  hasRetryWarnings,
+  hasWarnings,
+  summaryLine,
+  formatWarningLines,
+  reportError,
+  isDraftError,
+} from './page-io.js';
 
 const USAGE = `Answer me with HTML ${VERSION} — renders a Markdown draft into a single-file HTML explainer page
 
@@ -53,6 +72,7 @@ Usage:
   am lint   <file|->  [--style off|80|strict]     run only the STE controlled-writing check
   am config [set <key> <value> | get <key> | reset [key]]  show or change settings
   am serve  [--port 8765] [--lan | --tailscale | --public-url <origin>] [--secret-file <path>]  serve pages over http on 127.0.0.1 (--lan: on the local network; --tailscale: on your tailnet only); am render then prints a link:
+  am mcp                                          start the stdio MCP server for Antigravity and MCP App hosts
   am clean  [--days 30] [--all] [--dry-run]       delete old pages, videos and saved drafts, and the voice-over cache
   am theme check <name|file.json> [--no-open]     check a theme's colors and contrast, and render specimen pages
   am theme add <name> [--use] [--force]           install a theme from the catalog (answer-me-with-html.com/themes/); --use makes it the default
@@ -294,6 +314,7 @@ export async function main(argv, io = {}) {
     case 'theme': return cmdTheme(arg, rest[0], opts, ctx);
     case 'clean': return cmdClean(opts, { print, fail, env });
     case 'serve': return cmdServe(opts, ctx);
+    case 'mcp': return cmdMcp(ctx);
     case '__update-check': return (await runUpdateCheck(amHome(env))) ? 0 : 1;
     case 'list': return cmdList(ctx), 0;
     case 'help': return cmdHelp(arg, { print, fail });
@@ -380,27 +401,27 @@ async function cmdRender(src, opts, ctx, baseDir, from) {
 // The new-version button for the page, from the version the background check last saw (src/update.js).
 const updateFor = (config, { env, io }) => pageUpdate(readState(amHome(env)), VERSION, io.scriptPath, env, config.values);
 
-// Any note that asks the author to fix the draft: STE, code, math, diagram and raw-HTML warnings.
-const hasWarnings = (result) => hasRetryWarnings(result) || (result.stats.componentWarnings ?? []).length > 0 || (result.stats.htmlWarnings ?? []).length > 0;
+// Start the stdio MCP server: load sibling am-mcp.mjs from bundled skill scripts, or src/mcp.js in source runs.
+async function cmdMcp(ctx) {
+  const sibling = ctx.io.scriptPath ? join(dirname(ctx.io.scriptPath), 'am-mcp.mjs') : null;
+  if (sibling && existsSync(sibling)) {
+    const mod = await import(pathToFileURL(sibling).href);
+    await mod.runMcpServer({ env: ctx.env, cwd: ctx.io.cwd });
+    return 0;
+  }
+  if (ctx.io.scriptPath?.endsWith('.mjs')) {
+    ctx.fail('✗ am-mcp.mjs was not found next to am.mjs');
+    return 1;
+  }
+  const devPath = './mcp.js';
+  const { runMcpServer } = await import(devPath);
+  await runMcpServer({ env: ctx.env, cwd: ctx.io.cwd });
+  return 0;
+}
 
 // A draft that needs fixing is edited in a file, and the line numbers of every message must match that file. A draft read from stdin
 // is saved verbatim in drafts/ of the data directory and its path is printed; a draft given as a file already is that file.
 const draftsDir = (home) => join(resolve(home), 'drafts');
-
-function draftTitle(src) {
-  const m = src.match(/^title:\s*["']?(.+?)["']?\s*$/m) ?? src.match(/^#\s+(.+)$/m);
-  return m?.[1] ?? '';
-}
-
-// What a default file name is made from: the draft's file: when it has an ASCII letter or digit (a title with none gives page-<time>),
-// otherwise the title. slug() then applies the same rule to either.
-function nameSource({ file, title }) {
-  return /[A-Za-z0-9]/.test(String(file ?? '')) ? file : title;
-}
-
-function draftName(src) {
-  return nameSource({ file: frontmatterValue(src, 'file'), title: draftTitle(src) });
-}
 
 // The absolute path of the saved draft, or null when neither the data directory nor the temporary folder can take it. Saving is a side
 // step: a page may already be written, so any file-system error only moves on to the next folder.
@@ -454,9 +475,6 @@ function isKeptDraft(path, { env }) {
   return [draftsDir(amHome(env)), draftsDir(tempHome())].includes(dirname(path)) && basename(path).endsWith('.md');
 }
 
-// Errors that name a place in the draft: a stdin draft is saved so the agent edits only the flagged lines.
-const isDraftError = (e) => e instanceof DraftErrors || e instanceof RenderError || e instanceof LintError || (e instanceof ParseError && e.line > 0);
-
 function reportDraftError(e, src, from, ctx) {
   const code = reportError(e, ctx.fail);
   if (from?.stdin && isDraftError(e)) {
@@ -464,16 +482,6 @@ function reportDraftError(e, src, from, ctx) {
     if (saved) ctx.fail(`  draft: ${saved}`);
   }
   return code;
-}
-
-const hasRetryWarnings = (result) => result.warnings.length > 0 || (result.stats.codeWarnings ?? []).length > 0 || (result.stats.refWarnings ?? []).length > 0 || (result.stats.mathWarnings ?? []).length > 0;
-
-// The absolute path of a page, or false when arg does not name a .html file directly inside pages/ of the data directory or of the
-// temporary folder (where a page goes when the data directory is not writable). The file may be gone.
-function pagePath(arg, { env, io }, pages = join(amHome(env), 'pages')) {
-  const path = resolve(io.cwd ?? process.cwd(), arg);
-  const folders = [resolve(pages), resolve(tempHome(), 'pages')];
-  return folders.includes(dirname(path)) && basename(path).endsWith('.html') ? path : false;
 }
 
 const EXPORT_HELP = `Export a rendered page as an A4 PDF and/or PNG slices for a chat app
@@ -789,139 +797,6 @@ async function exportVideo(file, wav, format, { print, fail, env }) {
   return true;
 }
 
-function loadConfig({ fail, env, themes }) {
-  themeWarnings({ fail, themes });
-  const config = readConfig(env, themes);
-  if (config.warning) fail(`! ${config.warning}`);
-  return config;
-}
-
-// Theme files that were skipped, once per command.
-function themeWarnings({ fail, themes }) {
-  themes.warnings.forEach((w) => fail(`! ${w}`));
-}
-
-// Output path: the -o path when given, otherwise a file in folder (pages/ or videos/ by default). io.now can inject a clock.
-function outputPath(dir, title, opts, { env, io, fail }, folder = join(amHome(env), dir)) {
-  if (opts.out) {
-    const file = resolve(io.cwd ?? process.cwd(), opts.out);
-    if (statSync(file, { throwIfNoEntry: false })?.isDirectory()) {
-      fail('✗ -o names a folder; give a file path, for example -o page.html');
-      return null;
-    }
-    return file;
-  }
-  const file = join(folder, `${slug(title)}-${stamp(new Date(io.now?.() ?? Date.now()))}.html`);
-  return opts.replace === undefined ? unusedPagePath(file) : file;
-}
-
-// A default name that does not exist yet: a second page in the same second gets -2, -3 … before .html.
-function unusedPagePath(file) {
-  for (let n = 1; ; n++) {
-    const candidate = n === 1 ? file : file.replace(/\.html$/, `-${n}.html`);
-    if (!existsSync(candidate)) return candidate;
-  }
-}
-
-// True when target resolves to a path strictly inside dir. A plain prefix test on a filesystem root would build "//" and never
-// match; path.relative copes with the root and with a path that merely shares a prefix (a sibling folder).
-const inside = (dir, target) => {
-  const rel = relative(resolve(dir), resolve(target));
-  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-};
-
-// Write a page. A page inside the data directory makes it private first; a page saved elsewhere (-o) leaves its folder alone.
-// A page in the managed pages folder (pages/ or pages_dir) is written to a temp file and renamed over the old one, so am serve
-// (src/serve.js) never reloads a half-written page. Elsewhere it is written in place: a rename would replace a symlink with a
-// plain file and drop the file's mode and hard links.
-// modeFrom: the earlier page that --replace names. The new page usually has a new name (a later stamp), so it takes that page's mode.
-function writePage(file, html, env, pages = join(amHome(env), 'pages'), modeFrom = null) {
-  const home = resolve(amHome(env));
-  const path = resolve(file);
-  if (inside(home, path)) ensureHome(home);
-  mkdirSync(dirname(file), { recursive: true });
-  if (!inside(pages, path)) return writeFileSync(file, html);
-  // pages_dir may be a shared folder another user can write to. The temp file has a random name and is created exclusively ('wx'
-  // refuses an existing path, a planted symlink too), and only a temp file this call created is removed.
-  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
-  // A page being replaced keeps its mode: the temp file starts private (0600) and takes the old page's mode before the rename,
-  // instead of the default 0644 that would open a private page to other users. The old page is the one --replace names, or the
-  // file already at this path.
-  const mode = (modeFrom && modeOf(modeFrom)) ?? statSync(file, { throwIfNoEntry: false })?.mode;
-  // Open first, so the temp file counts as ours before any byte is written: a write that fails half way (ENOSPC) still removes it.
-  let fd = null;
-  let created = false;
-  try {
-    fd = openSync(tmp, 'wx', mode === undefined ? 0o666 : 0o600);
-    created = true;
-    writeFileSync(fd, html);
-    closeSync(fd);
-    fd = null;
-    if (mode !== undefined) chmodSync(tmp, mode & 0o777);
-    renameOver(tmp, file);
-  } finally {
-    if (fd !== null) closeSync(fd);
-    if (created) rmSync(tmp, { force: true });
-  }
-}
-
-// The mode of the page --replace names. A page this session cannot reach (a folder it may not enter) counts as private, so the
-// fallback in the temporary folder still saves the new page, as 0600.
-function modeOf(path) {
-  try {
-    return statSync(path, { throwIfNoEntry: false })?.mode;
-  } catch (e) {
-    if (!isDenied(e)) throw e;
-    return 0o600;
-  }
-}
-
-// Write the page where it was planned. A session that may not write there (a host sandbox that allows writes only in the workspace
-// and the temporary folder) gets the page in a private folder of the temporary folder instead, but only when fallback ('pages' or
-// 'videos') names the default location's folder: a page the user named with -o, or one patched in place, never moves. Returns
-// { file, notice } with the path actually written, or null after one line that says what to run instead.
-// inPlace: am patch, which takes no -o, so its hint does not name -o. modeFrom: the page --replace names (see writePage).
-function savePage(html, file, { fallback, inPlace, pages, modeFrom }, { fail, env }) {
-  const home = amHome(env);
-  const pageRoot = pages ?? join(home, 'pages');
-  const inHome = inside(home, file);
-  const hint = (path) => {
-    if (inPlace) return 'Copy the page to a folder this session can write to and patch the copy';
-    return inHome
-      ? `If this session can write only inside the workspace, run the command again with -o "<workspace>/.tmp/answers/${basename(path)}"`
-      : 'Give -o a file in a folder this session can write to';
-  };
-  const refuse = (path, e) => fail(`✗ Cannot write the page: permission denied (${e.code}) ${path}. ${hint(path)}`);
-  try {
-    writePage(file, html, env, pageRoot, modeFrom);
-    return { file };
-  } catch (e) {
-    if (!isDenied(e)) throw e;
-    if (!(fallback && inHome)) return refuse(file, e), null;
-    const spare = join(tempHome(), fallback, basename(file));
-    try {
-      checkedTempHome({ create: true });
-      writePage(spare, html, env, join(tempHome(), 'pages'), modeFrom);
-      return { file: spare, notice: `  ! ${home} is not writable (${e.code}): saved in the temporary folder, which the system may clear` };
-    } catch (t) {
-      if (t instanceof UnsafeTempHome) fail(`✗ Cannot write the page: ${home} is not writable (${e.code}) and ${t.dir} is not a private folder of this user. Give -o a file in a folder this session can write to`);
-      else if (isDenied(t)) refuse(spare, t);
-      else throw t;
-      return null;
-    }
-  }
-}
-
-// The earlier page of --replace goes away once the new one is written. A folder that cannot be changed keeps it, with one line.
-function removeEarlier(file, { fail }) {
-  try {
-    rmSync(file, { force: true });
-  } catch (e) {
-    if (!isDenied(e)) throw e;
-    fail(`! Kept the earlier page ${file} (permission denied, ${e.code})`);
-  }
-}
-
 // Write the page, print the path, a one-line summary (note follows the summary) and writing warnings. Shared by render / video / patch.
 // Returns the path written, or null when the page could not be written (see savePage).
 function emit(result, file, ctx, { note = '', fallback, inPlace, pages, modeFrom } = {}) {
@@ -936,63 +811,9 @@ function emit(result, file, ctx, { note = '', fallback, inPlace, pages, modeFrom
   print(`  ${summaryLine(result)}${note}`);
   // The code the page now holds, so the user can check it before sharing the page.
   if (result.stats.code?.length) print(`  code embedded from: ${result.stats.code.join(', ')}`);
-  const long = result.stats.codeWarnings ?? [];
-  if (long.length) {
-    print(`  code ${count(long.length, 'warning')} (trim the block and run again, or keep it if every line matters):`);
-    long.forEach((w) => print(`  L${w.line} [${w.rule}] ${w.message}`));
-  }
-  printRefWarnings(result.stats.refWarnings, print);
-  printComponentWarnings(result.stats.componentWarnings, print);
-  printHtmlWarnings(result.stats.htmlWarnings, print);
-  printMathWarnings(result.stats.mathWarnings, print);
-  printWarnings(result.warnings, print, result.meta.style);
+  formatWarningLines(result).forEach((l) => print(l));
   return saved.file;
 }
-
-// A path:line span in the prose whose file or lines are not in the current folder (src/refs.js). The page is still written.
-function printRefWarnings(notes = [], print) {
-  if (!notes.length) return;
-  print(`  refs ${count(notes.length, 'warning')} (fix the path or the lines and run again; keep it if the path is from another project):`);
-  notes.slice(0, MAX_LISTED_WARNINGS).forEach((w) => print(`  L${w.line} [${w.rule}] ${w.message}`));
-  if (notes.length > MAX_LISTED_WARNINGS) print(`  … ${notes.length - MAX_LISTED_WARNINGS} more`);
-}
-
-// What a component noticed in its own block (a group box that would be empty after a change). The page is still written.
-function printComponentWarnings(notes = [], print) {
-  if (!notes.length) return;
-  print(`  diagram ${count(notes.length, 'warning')} (the page is written; fix the draft if that is not what you meant):`);
-  [...notes].sort((a, b) => a.line - b.line).slice(0, MAX_LISTED_WARNINGS).forEach((w) => print(`  L${w.line} [${w.component}] ${w.message}`));
-  if (notes.length > MAX_LISTED_WARNINGS) print(`  … ${notes.length - MAX_LISTED_WARNINGS} more`);
-}
-
-// Raw HTML the render changed (a placeholder shown as text, a tag or attribute removed). Not STE warnings: they never fail style: strict.
-function printHtmlWarnings(notes = [], print) {
-  const lines = [...new Set([...notes].sort((a, b) => a.line - b.line).map((w) => `L${w.line} [html] ${w.message}`))];
-  if (!lines.length) return;
-  print(`  html ${count(lines.length, 'warning')} (the page differs from the draft here; fix the draft if that is not what you meant):`);
-  lines.slice(0, MAX_LISTED_WARNINGS).forEach((l) => print(`  ${l}`));
-  if (lines.length > MAX_LISTED_WARNINGS) print(`  … ${lines.length - MAX_LISTED_WARNINGS} more`);
-}
-
-// A formula Temml could not read (shown as raw TeX) or one that uses \ref, \eqref or \label. The page is written, but it is not what the draft meant, so it does not open.
-function printMathWarnings(notes = [], print) {
-  if (!notes.length) return;
-  print(`  math ${count(notes.length, 'warning')} (the page is written; fix the TeX and render again):`);
-  [...notes].sort((a, b) => a.line - b.line).slice(0, MAX_LISTED_WARNINGS).forEach((w) => print(`  L${w.line} [math] ${w.message}`));
-  if (notes.length > MAX_LISTED_WARNINGS) print(`  … ${notes.length - MAX_LISTED_WARNINGS} more`);
-}
-
-function summaryLine(result) {
-  const { meta, stats } = result;
-  if (result.beats !== undefined) {
-    return `video · ${meta.theme} · ${count(stats.panels, 'scene')} · ${count(result.beats, 'beat')} · ${result.duration.toFixed(1)}s · voice: ${result.voiceName}`;
-  }
-  const comps = Object.entries(stats.components).map(([k, v]) => `${k}×${v}`).join(' ');
-  return `${meta.template} · ${meta.theme} · ${count(stats.panels, 'panel')}${comps ? ` · ${comps}` : ''}`;
-}
-
-// "1 file", "2 files".
-const count = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 
 // Wrap-up after a successful render: print maintenance notices, open the browser per config. io.open can inject the opener.
 function finish(file, opts, config, ctx) {
@@ -1088,38 +909,6 @@ function printWarnings(warnings, print, style) {
   print(`  STE ${count(warnings.length, 'warning')} (fix the draft and run again):`);
   warnings.slice(0, MAX_LISTED_WARNINGS).forEach((w) => print(`  ${formatWarning(w)}`));
   if (warnings.length > MAX_LISTED_WARNINGS) print(`  … ${warnings.length - MAX_LISTED_WARNINGS} more; run am lint to see all`);
-}
-
-// Print one draft error in its format; false when e is not one.
-function reportItem(e, fail) {
-  if (e instanceof RenderError) {
-    fail(`✗ L${e.line} [${e.component}] ${e.message}`);
-    if (e.example) fail(`  Correct example:\n${e.example.replace(/^/gm, '    ')}`);
-    fail(`  Full syntax: am help ${e.component}`);
-    return true;
-  }
-  if (e instanceof ParseError) {
-    fail(`✗ ${e.line ? `L${e.line} ` : ''}Cannot parse the draft: ${e.message}`);
-    if (e.example) fail(`  Correct example:\n${e.example.replace(/^/gm, '    ')}`);
-    return true;
-  }
-  return false;
-}
-
-function reportError(e, fail) {
-  if (e instanceof DraftErrors) {
-    e.errors.slice(0, MAX_LISTED_WARNINGS).forEach((item) => reportItem(item, fail));
-    if (e.errors.length > MAX_LISTED_WARNINGS) fail(`  … ${e.errors.length - MAX_LISTED_WARNINGS} more`);
-    fail(`✗ ${e.errors.length} errors in the draft; no page was written`);
-    return 1;
-  }
-  if (reportItem(e, fail)) return 1;
-  if (e instanceof LintError) {
-    fail(`✗ ${e.message}; no page was written:`);
-    e.warnings.forEach((w) => fail(`  ${formatWarning(w)}`));
-    return 1;
-  }
-  throw e;
 }
 
 const showValue = (v) => (typeof v === 'boolean' ? (v ? 'on' : 'off') : String(v));
@@ -1251,20 +1040,6 @@ function cmdHelp(name, { print, fail }) {
   }
   print(`${comp.name} — ${comp.summary}\n\n${comp.syntax}\n\nExample:\n${comp.specimen ?? comp.example}`);
   return 0;
-}
-
-function slug(title) {
-  const s = String(title || '').replace(/[^A-Za-z0-9]+/g, '-').toLowerCase().replace(/^-+|-+$/g, '');
-  if (!s) return 'page';
-  if (s.length <= 24) return s;
-  const cut = s.slice(0, 24);
-  const at = cut.lastIndexOf('-');
-  return at > 0 ? cut.slice(0, at) : cut;
-}
-
-function stamp(d) {
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
 function openFile(file) {
