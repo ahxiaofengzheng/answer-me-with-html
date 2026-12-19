@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const json = (rel) => JSON.parse(readFileSync(join(ROOT, rel), 'utf8'));
@@ -127,5 +129,75 @@ test('install: the DSH patch resolves bundledSkillDir to the skills directory of
     assert.ok(existsSync(join(dir, 'answer-me-with-html/scripts/am.mjs')));
   } finally {
     rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+test('install: Antigravity plugin metadata matches version, points to am-mcp.mjs, and has no duplicate SKILL.md', () => {
+  const pkg = json('package.json');
+  const plugin = json('plugins/antigravity/plugin.json');
+  assert.equal(plugin.name, 'answer-me-with-html');
+  assert.equal(plugin.version, pkg.version);
+  assert.ok(existsSync(join(ROOT, 'plugins/antigravity/rules/AGENTS.md')));
+
+  const mcp = json('plugins/antigravity/mcp_config.json');
+  const entry = mcp.mcpServers?.['answer-me-with-html'];
+  assert.equal(entry?.command, 'node');
+  assert.ok(Array.isArray(entry?.args) && entry.args.includes('${PLUGIN_ROOT}/skills/answer-me-with-html/scripts/am-mcp.mjs'));
+
+  const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const full = join(dir, e.name);
+    assert.equal(e.isSymbolicLink(), false, `unexpected symlink: ${full}`);
+    return e.isDirectory() ? walk(full) : [full];
+  });
+  const files = walk(join(ROOT, 'plugins/antigravity'));
+  assert.equal(files.some((f) => f.endsWith('SKILL.md')), false, 'plugins/antigravity must not duplicate SKILL.md');
+});
+
+test('install: installAntigravity assembles a standalone plugin directory that starts MCP without node_modules', async () => {
+  const { installAntigravity } = await import('../scripts/install-antigravity.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'am-agy-install-'));
+  const targetDir = join(tmp, 'answer-me-with-html');
+  const home = join(tmp, 'am-home');
+  try {
+    installAntigravity({ targetDir, rootDir: ROOT });
+    for (const rel of [
+      'plugin.json',
+      'mcp_config.json',
+      'rules/AGENTS.md',
+      'assets/logo.svg',
+      'skills/answer-me-with-html/SKILL.md',
+      'skills/answer-me-with-html/scripts/am.mjs',
+      'skills/answer-me-with-html/scripts/am-mcp.mjs',
+    ]) {
+      assert.ok(existsSync(join(targetDir, rel)), `missing assembled ${rel}`);
+    }
+    const walkDirs = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+      assert.equal(e.isSymbolicLink(), false);
+      assert.notEqual(e.name, 'node_modules');
+      assert.notEqual(e.name, 'package.json');
+      const full = join(dir, e.name);
+      return e.isDirectory() ? walkDirs(full) : [];
+    });
+    walkDirs(targetDir);
+
+    const mcpCfg = JSON.parse(readFileSync(join(targetDir, 'mcp_config.json'), 'utf8'));
+    const srv = mcpCfg.mcpServers['answer-me-with-html'];
+    const args = srv.args.map((a) => a.replace('${PLUGIN_ROOT}', targetDir));
+    const transport = new StdioClientTransport({
+      command: srv.command,
+      args,
+      env: { ...process.env, AM_HOME: home },
+      cwd: tmp,
+    });
+    const client = new Client({ name: 'agy-install-test', version: '1.0.0' }, {});
+    try {
+      await client.connect(transport);
+      const { tools } = await client.listTools();
+      assert.ok(tools.some((t) => t.name === 'am_render'));
+    } finally {
+      await client.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

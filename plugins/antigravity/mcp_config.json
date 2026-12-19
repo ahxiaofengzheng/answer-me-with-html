@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "answer-me-with-html": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/skills/answer-me-with-html/scripts/am-mcp.mjs"]
+    }
+  }
+}

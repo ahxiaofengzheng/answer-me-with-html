@@ -17,6 +17,7 @@ const FILES = [
   'package-lock.json',
   'skills/.claude-plugin/plugin.json',
   '.claude-plugin/marketplace.json',
+  'plugins/antigravity/plugin.json',
 ];
 
 const current = JSON.parse(readFileSync(new URL('package.json', ROOT), 'utf8')).version;

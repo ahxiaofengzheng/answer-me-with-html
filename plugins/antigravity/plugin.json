@@ -1,0 +1,13 @@
+{
+  "name": "answer-me-with-html",
+  "displayName": "Answer me with HTML",
+  "description": "Turn complex explanations, diagrams, comparisons, and decisions into an interactive single-page HTML viewer inside Antigravity with direct Agent feedback sending.",
+  "version": "0.6.4",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "QingYunA",
+    "url": "https://github.com/QingYunA/answer-me-with-html"
+  },
+  "repository": "https://github.com/QingYunA/answer-me-with-html",
+  "homepage": "https://github.com/QingYunA/answer-me-with-html#readme"
+}

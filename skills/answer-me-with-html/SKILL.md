@@ -58,6 +58,13 @@ If the context contains the `[answer-me-with-html always-on]` reminder (the user
 - The internal-report rule of step 1 applies here too: a delegated report that inherits the always-on rule renders no page, unless the delegated task explicitly asks for one.
 - Produce no page for small talk, one or two sentences with no conclusion, pure command output, or when the user asks for plain text.
 
+### When the `am_render` MCP tool is available
+
+In hosts that expose the `am_render` MCP App tool (such as Antigravity):
+- Prefer calling `am_render` with `draft` over running shell CLI commands. The interactive page opens in the MCP App side pane, where each panel has a direct **Send** button and **Send all** bar that send `# Re:` replies directly back to the chat.
+- To update one panel after user feedback while preserving saved comments and answers, call `am_render` with `panel` and `content` (and optional `page_id`).
+- When the MCP App viewer renders `ask` decision cards directly inside the pane, do not interrupt the user with a separate blocking host choice tool (`ask_user_question`).
+
 ## 2. Workflow (one Bash call)
 
 The CLI is bundled in this skill's directory: `scripts/am.mjs`, a single file with no dependencies to install; it needs only Node.js 20+. If `node` is not found or is older than v20, tell the user, show them the exact command to install the Node.js LTS (macOS `brew install node`, Windows `winget install OpenJS.NodeJS.LTS`, otherwise nvm, which adds lines to the shell profile), and run it only after they agree, then check `node --version` again. If they say no or it still fails, stop and tell them. Below, `am` always means:
