@@ -1,5 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { createMountScope, extractPageParts, clearMountedPage } from './mount.js';
+import { renderBrowserFallback } from './fallback.js';
 import { runPageRuntime } from 'virtual:am-page-runtime';
 
 const mount = document.getElementById('am-mount');
@@ -77,7 +78,26 @@ function mountPage(payload) {
   emptyEl.replaceChildren();
 
   activeScope?.dispose();
+  activeScope = null;
   clearMountedPage({ mount, styleEl: pageStyle });
+
+  const hostCaps = app.getHostCapabilities();
+  if (!hostCaps?.message) {
+    hasMountedPage = false;
+    document.title = payload.title || 'Answer me with HTML';
+    showHostTheme(app.getHostContext());
+    void renderBrowserFallback({
+      doc: document,
+      mount,
+      payload,
+      openBrowser: async (args) => {
+        const res = await app.callServerTool({ name: 'am_app_open_browser', arguments: args });
+        if (res?.isError) throw new Error('Failed to open browser');
+        return res?.structuredContent;
+      },
+    });
+    return;
+  }
 
   const { rootAttrs, css, bodyNodes, title } = extractPageParts(payload.html);
   for (const [k, v] of Object.entries(rootAttrs)) {
@@ -99,7 +119,6 @@ function mountPage(payload) {
     document.documentElement.setAttribute('data-mode', ctx.theme);
   }
 
-  const hostCaps = app.getHostCapabilities();
   const restored = payload.state && typeof payload.state === 'object' ? structuredClone(payload.state) : {};
   window.__amMcp = {
     pageId: payload.pageId,
@@ -179,6 +198,10 @@ async function handleToolResult(result) {
     return;
   }
   if (data.needsFetch && data.pageId) {
+    if (!app.getHostCapabilities()?.message) {
+      mountPage(data);
+      return;
+    }
     await openPageById(data.pageId);
     return;
   }

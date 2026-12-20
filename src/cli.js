@@ -51,6 +51,7 @@ import {
   pagePath,
   hasRetryWarnings,
   hasWarnings,
+  shouldOpen,
   summaryLine,
   formatWarningLines,
   reportError,
@@ -358,14 +359,7 @@ export function oldNodeHint(version = process.version) {
   return `Answer me with HTML needs Node.js 20 or newer (found ${version}). Update Node.js: https://nodejs.org/`;
 }
 
-// Whether to open automatically: --open forces it > --no-open > AM_NO_OPEN (not 0) > CI environment > config open.
-export function shouldOpen(opts, env, config) {
-  if (opts.open) return true;
-  if (opts['no-open']) return false;
-  if (env.AM_NO_OPEN && env.AM_NO_OPEN !== '0') return false;
-  if (env.CI) return false;
-  return config.open !== false;
-}
+export { shouldOpen };
 
 async function cmdRender(src, opts, ctx, baseDir, from) {
   const { fail, print } = ctx;

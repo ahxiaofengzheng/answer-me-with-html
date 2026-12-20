@@ -172,6 +172,15 @@ export function pagePath(arg, { env, io }, pages = join(amHome(env), 'pages')) {
 export const hasRetryWarnings = (result) => result.warnings.length > 0 || (result.stats.codeWarnings ?? []).length > 0 || (result.stats.refWarnings ?? []).length > 0 || (result.stats.mathWarnings ?? []).length > 0;
 export const hasWarnings = (result) => hasRetryWarnings(result) || (result.stats.componentWarnings ?? []).length > 0 || (result.stats.htmlWarnings ?? []).length > 0;
 
+// Whether to open automatically: --open forces it > --no-open > AM_NO_OPEN (not 0) > CI environment > config open.
+export function shouldOpen(opts, env, config) {
+  if (opts.open) return true;
+  if (opts['no-open']) return false;
+  if (env.AM_NO_OPEN && env.AM_NO_OPEN !== '0') return false;
+  if (env.CI) return false;
+  return config.open !== false;
+}
+
 export function summaryLine(result) {
   const { meta, stats } = result;
   if (result.beats !== undefined) {

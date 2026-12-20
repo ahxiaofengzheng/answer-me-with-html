@@ -1,6 +1,9 @@
-// MCP server (Antigravity / MCP Apps) exposing answer-me-with-html rendering, state persistence, and page listing.
+// MCP server (universal stdio + MCP Apps) exposing answer-me-with-html rendering, broker feedback tools, state persistence, and page listing.
 import { readFileSync } from 'node:fs';
 import { resolve, dirname, basename } from 'node:path';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -12,6 +15,7 @@ import { loadThemes } from './themes/registry.js';
 import { amHome, pagesDir } from './config.js';
 import { loadMath } from './math-load.js';
 import { readPage, readPageTitle } from './page.js';
+import { createBrokerClient } from './mcp-broker-client.js';
 import {
   loadConfig,
   draftTitle,
@@ -19,6 +23,8 @@ import {
   outputPath,
   savePage,
   removeEarlier,
+  hasRetryWarnings,
+  shouldOpen,
   summaryLine,
   formatWarningLines,
   reportError,
@@ -26,6 +32,7 @@ import {
 } from './page-io.js';
 import {
   MAX_STATE_BYTES,
+  normalizePageId,
   pageIdFromFile,
   findPageById,
   resolveExplicitPage,
@@ -40,9 +47,75 @@ export { MAX_STATE_BYTES, hasPendingFeedback };
 export const VIEWER_URI = 'ui://answer-me-with-html/viewer.html';
 export const LARGE_PAGE_BYTES = 512 * 1024;
 
+const SELF_PATH = fileURLToPath(import.meta.url);
+const DEFAULT_SCRIPT_PATH = SELF_PATH.endsWith('am-mcp.mjs')
+  ? SELF_PATH
+  : fileURLToPath(new URL('../bin/am-mcp.js', import.meta.url));
+const DEFAULT_WAIT_TIMEOUT_SECONDS = 600;
+const MAX_OPENED_RENDER_IDS = 200;
+
 const errorResult = (text) => ({ isError: true, content: [{ type: 'text', text }] });
 
-function buildPageToolResult({ verb, pageId, title, filePath, html, state, result, uiSupported, warnings = [] }) {
+function defaultOpenUrl(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return false;
+  const [cmd, args] = process.platform === 'darwin' ? ['open', [url]]
+    : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]]
+      : ['xdg-open', [url]];
+  try {
+    spawn(cmd, args, { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rememberBounded(set, value, max = MAX_OPENED_RENDER_IDS) {
+  if (!value) return false;
+  if (set.has(value)) return true;
+  set.add(value);
+  while (set.size > max) {
+    set.delete(set.values().next().value);
+  }
+  return false;
+}
+
+function isKnownMessageHost(clientInfo) {
+  const name = typeof clientInfo?.name === 'string' ? clientInfo.name : '';
+  return /antigravity|claude/i.test(name);
+}
+
+function formatGuidance({ uiSupported, clientInfo, brokerUrl, opened }) {
+  if (uiSupported) {
+    if (isKnownMessageHost(clientInfo)) {
+      return 'Interactive viewer opened in MCP App pane. Do not repeat raw HTML in chat, and do not call blocking ask_user_question tools when interactive controls or feedback boxes are rendered in the page.';
+    }
+    return `Interactive inline view opened${brokerUrl ? ` (${brokerUrl})` : ''}. Do not repeat raw HTML in chat, and do not call blocking ask_user_question tools when interactive controls are rendered. If the host does not show Send buttons, the page will open in the browser${brokerUrl ? ` (${brokerUrl})` : ''} and you can call am_wait_reply to wait for feedback.`;
+  }
+  if (brokerUrl && opened) {
+    return `Opened in browser at ${brokerUrl}. Call am_wait_reply to wait for reader feedback, or am_get_feedback later.`;
+  }
+  if (brokerUrl) {
+    return `Review in browser at ${brokerUrl} (not auto-opened). Call am_wait_reply after the user opens it, or am_get_feedback later.`;
+  }
+  return 'Open the rendered HTML file in a browser to review panels and collect feedback.';
+}
+
+function buildPageToolResult({
+  verb,
+  pageId,
+  title,
+  filePath,
+  html,
+  state,
+  result,
+  uiSupported,
+  clientInfo,
+  brokerUrl,
+  sessionId,
+  renderId,
+  opened,
+  warnings = [],
+}) {
   const fileName = basename(filePath);
   const needsFetch = Buffer.byteLength(html, 'utf8') > LARGE_PAGE_BYTES;
   const structuredContent = {
@@ -51,6 +124,10 @@ function buildPageToolResult({ verb, pageId, title, filePath, html, state, resul
     fileName,
     filePath,
     state,
+    brokerUrl,
+    sessionId,
+    renderId,
+    opened,
     ...(needsFetch ? { needsFetch: true } : { html }),
   };
   const lines = [`${verb} "${title}" (${filePath})`];
@@ -60,9 +137,7 @@ function buildPageToolResult({ verb, pageId, title, filePath, html, state, resul
     const warnLines = formatWarningLines(result).filter((l) => l.trim() !== 'STE ✓ 0 warnings');
     lines.push(...warnLines);
   }
-  lines.push(uiSupported
-    ? 'Interactive viewer opened in MCP App pane. Do not repeat raw HTML in chat, and do not call blocking ask_user_question tools when interactive controls or feedback boxes are rendered in the page.'
-    : 'Open the rendered HTML file in a browser to review panels and collect feedback.');
+  lines.push(formatGuidance({ uiSupported, clientInfo, brokerUrl, opened }));
   return {
     content: [{ type: 'text', text: lines.join('\n') }],
     structuredContent,
@@ -76,9 +151,72 @@ function captureCli(fn) {
   return { val, out, err };
 }
 
-export function createMcpServer({ home, env = process.env, cwd = process.cwd(), version = VERSION } = {}) {
+export function createMcpServer({
+  home,
+  env = process.env,
+  cwd = process.cwd(),
+  version = VERSION,
+  scriptPath = DEFAULT_SCRIPT_PATH,
+  openUrl = defaultOpenUrl,
+  brokerClient,
+} = {}) {
   const activeEnv = home ? { ...env, AM_HOME: home } : env;
   const server = new McpServer({ name: 'answer-me-with-html', version });
+
+  let activeBroker = brokerClient ?? null;
+  let lastBrokerUrl = null;
+  const brokerUrlByPage = new Map();
+  const openedRenderIds = new Set();
+
+  const recordBrokerUrl = (pageId, url) => {
+    if (!url) return;
+    lastBrokerUrl = url;
+    if (pageId) {
+      brokerUrlByPage.delete(pageId);
+      brokerUrlByPage.set(pageId, url);
+      while (brokerUrlByPage.size > MAX_OPENED_RENDER_IDS) {
+        brokerUrlByPage.delete(brokerUrlByPage.keys().next().value);
+      }
+    }
+  };
+
+  const getBrokerClient = () => {
+    if (!activeBroker) {
+      const themes = loadThemes(amHome(activeEnv));
+      const config = loadConfig({ fail: () => {}, env: activeEnv, themes });
+      activeBroker = createBrokerClient({
+        home: amHome(activeEnv),
+        env: activeEnv,
+        cwd,
+        scriptPath,
+        clientInfo: server.server.getClientVersion(),
+        pagesDir: pagesDir(activeEnv, config),
+      });
+    }
+    return activeBroker;
+  };
+
+  const ensureBrokerSession = async () => {
+    const client = getBrokerClient();
+    if (typeof client.connect === 'function') await client.connect();
+    return client;
+  };
+
+  const prevOnInitialized = server.server.oninitialized;
+  server.server.oninitialized = () => {
+    prevOnInitialized?.();
+    ensureBrokerSession().catch((err) => {
+      process.stderr.write(`! answer-me-with-html broker connect warning: ${err?.message || err}\n`);
+    });
+  };
+
+  const prevOnClose = server.server.onclose;
+  server.server.onclose = () => {
+    prevOnClose?.();
+    if (activeBroker && typeof activeBroker.close === 'function') {
+      Promise.resolve(activeBroker.close()).catch(() => {});
+    }
+  };
 
   registerAppResource(
     server,
@@ -102,6 +240,35 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
   );
 
   const uiSupported = () => Boolean(getUiCapability(server.server.getClientCapabilities()));
+  const currentClientInfo = () => server.server.getClientVersion();
+
+  const registerAndMaybeOpen = async ({ pageId, filePath, args, config, result, isUiSupported, notes }) => {
+    const renderId = randomBytes(8).toString('hex');
+    let brokerUrl;
+    let sessionId;
+    try {
+      const client = await ensureBrokerSession();
+      const reg = await client.registerPage({ pageId, filePath, pagesDir: dirname(filePath) });
+      brokerUrl = reg?.url;
+      sessionId = reg?.sessionId ?? client.sessionId;
+      recordBrokerUrl(pageId, brokerUrl);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      process.stderr.write(`! answer-me-with-html broker unavailable: ${msg}\n`);
+      notes.push(`! Feedback broker unavailable (${msg}); review the rendered file directly.`);
+    }
+
+    let opened = false;
+    if (!isUiSupported && brokerUrl) {
+      const retryWarned = result ? hasRetryWarnings(result) : false;
+      const autoOpen = args.open === true || (args.open !== false && shouldOpen({}, activeEnv, config.values) && !retryWarned);
+      if (autoOpen) {
+        opened = openUrl(brokerUrl) !== false;
+        if (opened) rememberBounded(openedRenderIds, renderId);
+      }
+    }
+    return { brokerUrl, sessionId, renderId, opened };
+  };
 
   const renderSchema = z.object({
     draft: z.string().optional().describe('Markdown draft text to render as an interactive HTML page.'),
@@ -115,6 +282,7 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
     template: z.string().optional().describe('Template override (sheet, doc, explorer).'),
     style: z.string().optional().describe('STE writing style override (off, 80, strict).'),
     mode: z.string().optional().describe('Color mode override (auto, light, dark).'),
+    open: z.boolean().optional().describe('Override auto-opening the rendered page in the browser on non-UI hosts.'),
   });
 
   const renderTool = registerAppTool(
@@ -122,7 +290,7 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
     'am_render',
     {
       title: 'Answer me with HTML',
-      description: 'Render an extended Markdown draft into a visual interactive HTML page, patch a single ## panel in place, or open an existing/latest rendered page inside the MCP App side pane.',
+      description: 'Render an extended Markdown draft into a visual interactive HTML page, patch a single ## panel in place, or open an existing/latest rendered page inside the MCP App side pane or browser.',
       inputSchema: renderSchema,
       _meta: {
         ui: { resourceUri: VIEWER_URI },
@@ -149,6 +317,8 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
       const notes = [];
       const config = loadConfig({ fail: (l) => notes.push(l), env: activeEnv, themes });
       const pages = pagesDir(activeEnv, config);
+      const isUiSupported = uiSupported();
+      const clientInfo = currentClientInfo();
 
       // Mode B: Patch one panel in place.
       if (args.panel !== undefined) {
@@ -190,6 +360,15 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
         const pageId = pageIdFromFile(savedCap.val.file);
         const state = readMcpState(pageId, activeEnv);
         const title = readPageTitle(patched.result.html) || patched.result.meta.title || pageId;
+        const brokerMeta = await registerAndMaybeOpen({
+          pageId,
+          filePath: savedCap.val.file,
+          args,
+          config,
+          result: patched.result,
+          isUiSupported,
+          notes,
+        });
         return buildPageToolResult({
           verb: 'Patched',
           pageId,
@@ -198,7 +377,9 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
           html: patched.result.html,
           state,
           result: patched.result,
-          uiSupported: uiSupported(),
+          uiSupported: isUiSupported,
+          clientInfo,
+          ...brokerMeta,
           warnings: notes,
         });
       }
@@ -276,6 +457,15 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
         const state = readMcpState(pageId, activeEnv);
         const title = readPageTitle(result.html) || result.meta.title || draftTitle(src) || pageId;
         if (saveCap.val.notice) notes.push(saveCap.val.notice);
+        const brokerMeta = await registerAndMaybeOpen({
+          pageId,
+          filePath: saveCap.val.file,
+          args,
+          config,
+          result,
+          isUiSupported,
+          notes,
+        });
         return buildPageToolResult({
           verb: 'Rendered',
           pageId,
@@ -284,7 +474,9 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
           html: result.html,
           state,
           result,
-          uiSupported: uiSupported(),
+          uiSupported: isUiSupported,
+          clientInfo,
+          ...brokerMeta,
           warnings: notes,
         });
       }
@@ -314,6 +506,15 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
       readPage(html);
       const title = readPageTitle(html) || target.pageId;
       const state = readMcpState(target.pageId, activeEnv);
+      const brokerMeta = await registerAndMaybeOpen({
+        pageId: target.pageId,
+        filePath: target.filePath,
+        args,
+        config,
+        result: null,
+        isUiSupported,
+        notes,
+      });
       return buildPageToolResult({
         verb: 'Opened',
         pageId: target.pageId,
@@ -321,9 +522,126 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
         filePath: target.filePath,
         html,
         state,
-        uiSupported: uiSupported(),
+        uiSupported: isUiSupported,
+        clientInfo,
+        ...brokerMeta,
         warnings: notes,
       });
+    },
+  );
+
+  const waitReplyTool = server.registerTool(
+    'am_wait_reply',
+    {
+      title: 'Wait for Browser Reply',
+      description: 'Wait for the reader to submit feedback or finish reviewing a rendered page in the browser. Emits progress heartbeats when a progressToken is supplied and returns non-error timeout status if no reply arrives in time.',
+      inputSchema: z.object({
+        page_id: z.string().optional().describe('Optional page identifier to wait for; omit to accept feedback from any page in this session.'),
+        timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Maximum seconds to wait before returning timeout status (default 600).'),
+      }),
+    },
+    async (args = {}, extra) => {
+      const pageId = args.page_id !== undefined ? normalizePageId(args.page_id) : undefined;
+      if (args.page_id !== undefined && !pageId) {
+        return errorResult(`Invalid page_id "${args.page_id}".`);
+      }
+      const timeoutSec = args.timeout_seconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS;
+      let client;
+      try {
+        client = await ensureBrokerSession();
+      } catch (err) {
+        return errorResult(`Feedback broker unavailable: ${err?.message || err}`);
+      }
+      const progressToken = extra?._meta?.progressToken;
+      const startMs = Date.now();
+      const onHeartbeat = progressToken !== undefined
+        ? () => {
+          const progress = Math.min(timeoutSec, Math.max(1, Math.round((Date.now() - startMs) / 1000)));
+          Promise.resolve(extra.sendNotification?.({
+            method: 'notifications/progress',
+            params: {
+              progressToken,
+              progress,
+              total: timeoutSec,
+              message: 'Waiting for browser feedback…',
+            },
+          })).catch(() => {});
+        }
+        : undefined;
+
+      let outcome;
+      try {
+        outcome = await client.waitForReply({
+          pageId,
+          timeoutMs: timeoutSec * 1000,
+          signal: extra?.signal,
+          onHeartbeat,
+        });
+      } catch (err) {
+        return errorResult(`Failed while waiting for reply: ${err?.message || err}`);
+      }
+
+      const items = outcome?.items ?? [];
+      if (outcome?.status === 'received') {
+        const text = items.map((i) => i.markdown).filter(Boolean).join('\n\n---\n\n');
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: { status: 'received', items },
+        };
+      }
+      if (outcome?.status === 'done') {
+        return {
+          content: [{ type: 'text', text: 'Reader finished reviewing without comments.' }],
+          structuredContent: { status: 'done', pageId: items[0]?.pageId ?? pageId ?? null },
+        };
+      }
+      const timeoutUrl = (pageId && brokerUrlByPage.get(pageId)) || lastBrokerUrl;
+      return {
+        content: [{
+          type: 'text',
+          text: `No reply received within ${timeoutSec}s. The page remains open in the browser${timeoutUrl ? ` (${timeoutUrl})` : ''}; call am_wait_reply to continue waiting or am_get_feedback later.`,
+        }],
+        structuredContent: { status: 'timeout', pageId: pageId ?? null, brokerUrl: timeoutUrl ?? null },
+      };
+    },
+  );
+
+  const getFeedbackTool = server.registerTool(
+    'am_get_feedback',
+    {
+      title: 'Get Queued Feedback',
+      description: 'Drain or peek queued browser feedback received for this session without waiting.',
+      inputSchema: z.object({
+        page_id: z.string().optional().describe('Optional page identifier to filter queued feedback.'),
+        peek: z.boolean().optional().describe('When true, keep items in the queue after reading them.'),
+      }),
+    },
+    async (args = {}) => {
+      const pageId = args.page_id !== undefined ? normalizePageId(args.page_id) : undefined;
+      if (args.page_id !== undefined && !pageId) {
+        return errorResult(`Invalid page_id "${args.page_id}".`);
+      }
+      let client;
+      try {
+        client = await ensureBrokerSession();
+      } catch (err) {
+        if (!activeBroker) {
+          return {
+            content: [{ type: 'text', text: 'No queued feedback.' }],
+            structuredContent: { count: 0, items: [] },
+          };
+        }
+        client = activeBroker;
+        process.stderr.write(`! answer-me-with-html broker connect warning: ${err?.message || err}\n`);
+      }
+      const items = client.drainFeedback({ pageId, peek: Boolean(args.peek) });
+      const text = items.length
+        ? (items.map((i) => i.markdown).filter(Boolean).join('\n\n---\n\n') || `${items.length} feedback item(s) received.`)
+        : 'No queued feedback.';
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: { count: items.length, items },
+      };
     },
   );
 
@@ -433,7 +751,59 @@ export function createMcpServer({ home, env = process.env, cwd = process.cwd(), 
     },
   );
 
-  return { server, renderTool, listPagesTool, appGetPageTool, appSaveStateTool, appListPagesTool };
+  const appOpenBrowserTool = registerAppTool(
+    server,
+    'am_app_open_browser',
+    {
+      title: 'Open Page in Browser (App)',
+      description: 'Internal viewer tool to register a rendered page with the local broker and open it in the default browser.',
+      inputSchema: z.object({
+        pageId: z.string(),
+        renderId: z.string().optional(),
+      }),
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async ({ pageId, renderId }) => {
+      const themes = loadThemes(amHome(activeEnv));
+      const config = loadConfig({ fail: () => {}, env: activeEnv, themes });
+      const found = findPageById(pageId, activeEnv, config);
+      if (!found) return errorResult(`Unknown or invalid pageId "${pageId}".`);
+      let brokerUrl;
+      try {
+        const client = await ensureBrokerSession();
+        const reg = await client.registerPage({ pageId: found.pageId, filePath: found.filePath, pagesDir: dirname(found.filePath) });
+        brokerUrl = reg?.url;
+        recordBrokerUrl(found.pageId, brokerUrl);
+      } catch (err) {
+        return errorResult(`Feedback broker unavailable: ${err?.message || err}`);
+      }
+      if (!brokerUrl) return errorResult('Feedback broker did not return a page URL.');
+      let opened = false;
+      if (renderId !== undefined && renderId !== '') {
+        if (!rememberBounded(openedRenderIds, renderId)) {
+          opened = openUrl(brokerUrl) !== false;
+        }
+      } else {
+        opened = openUrl(brokerUrl) !== false;
+      }
+      return {
+        content: [{ type: 'text', text: brokerUrl }],
+        structuredContent: { opened, brokerUrl },
+      };
+    },
+  );
+
+  return {
+    server,
+    renderTool,
+    waitReplyTool,
+    getFeedbackTool,
+    listPagesTool,
+    appGetPageTool,
+    appSaveStateTool,
+    appListPagesTool,
+    appOpenBrowserTool,
+  };
 }
 
 export async function runMcpServer({ env = process.env, cwd = process.cwd() } = {}) {

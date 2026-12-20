@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, utimesSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -9,6 +10,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { EXTENSION_ID, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { createMcpServer } from '../src/mcp.js';
+import { shouldOpen as pageIoShouldOpen } from '../src/page-io.js';
+import { shouldOpen as cliShouldOpen } from '../src/cli.js';
 import {
   MAX_STATE_BYTES,
   normalizePageId,
@@ -31,15 +34,134 @@ function makeHome() {
   return mkdtempSync(join(tmpdir(), 'am-mcp-test-'));
 }
 
-async function connectPair({ home, uiCap = true } = {}) {
+function makeIsolatedEnv(home, extra = {}) {
+  const tmp = join(home, 'tmp');
+  mkdirSync(tmp, { recursive: true });
+  return {
+    ...process.env,
+    AM_HOME: home,
+    TEMP: tmp,
+    TMP: tmp,
+    TMPDIR: tmp,
+    AM_BROKER_IDLE_MS: '200',
+    ...extra,
+  };
+}
+
+function makeStubBroker(overrides = {}) {
+  const registered = [];
+  const queue = [];
+  const state = {
+    sessionId: 'stub-session',
+    connected: false,
+    closed: false,
+    registered,
+    queue,
+    async connect() {
+      state.connected = true;
+      return { sessionId: state.sessionId, port: 4321, secret: 'sec', baseUrl: 'http://127.0.0.1:4321', label: 'Stub' };
+    },
+    async registerPage({ pageId, filePath }) {
+      registered.push({ pageId, filePath });
+      return {
+        url: `http://127.0.0.1:4321/p/tok/${basename(filePath)}`,
+        token: 'tok',
+        sessionId: state.sessionId,
+        label: 'Stub',
+      };
+    },
+    async waitForReply() {
+      return { status: 'timeout', items: [] };
+    },
+    drainFeedback({ pageId, peek = false } = {}) {
+      const match = (item) => !pageId || item.pageId === pageId;
+      if (peek) return queue.filter(match);
+      const out = [];
+      for (let i = queue.length - 1; i >= 0; i -= 1) {
+        if (match(queue[i])) out.unshift(queue.splice(i, 1)[0]);
+      }
+      return out;
+    },
+    async close() {
+      state.closed = true;
+    },
+    ...overrides,
+  };
+  return state;
+}
+
+async function waitForBrokerCleanup(home, timeoutMs = 2000) {
+  const infoFile = join(home, 'broker', 'broker.json');
+  const deadline = Date.now() + timeoutMs;
+  while (existsSync(infoFile) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
+function cleanupHome(home) {
+  rmSync(home, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+}
+
+function postJson(url, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const data = JSON.stringify(body);
+    const req = request({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(data),
+        Origin: 'null',
+        'Sec-Fetch-Dest': 'empty',
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode, text, json: text ? JSON.parse(text) : null });
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+async function connectPair({
+  home,
+  uiCap = true,
+  clientName = 'test-client',
+  env,
+  openUrl = () => true,
+  brokerClient,
+  useRealBroker = false,
+} = {}) {
   const capabilities = uiCap
     ? { extensions: { [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } } }
     : {};
-  const { server } = createMcpServer({ home, env: { ...process.env, AM_HOME: home }, cwd: ROOT });
-  const client = new Client({ name: 'test-client', version: '1.0.0' }, { capabilities });
+  const activeEnv = env ?? makeIsolatedEnv(home);
+  const chosenBroker = useRealBroker ? undefined : (brokerClient ?? makeStubBroker());
+  const created = createMcpServer({
+    home,
+    env: activeEnv,
+    cwd: ROOT,
+    openUrl,
+    ...(chosenBroker !== undefined ? { brokerClient: chosenBroker } : {}),
+  });
+  const { server } = created;
+  const client = new Client({ name: clientName, version: '1.0.0' }, { capabilities });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return { server, client, close: async () => { await client.close(); await server.close(); } };
+  return {
+    ...created,
+    broker: chosenBroker,
+    client,
+    close: async () => { await client.close(); await server.close(); },
+  };
 }
 
 const VALID_DRAFT = `---
@@ -302,7 +424,7 @@ test('stdio transport: bin/am-mcp.js, am-mcp.mjs bundle, and am mcp CLI initiali
     const transport = new StdioClientTransport({
       command: process.execPath,
       args,
-      env: { ...process.env, AM_HOME: home },
+      env: makeIsolatedEnv(home),
       cwd: ROOT,
     });
     const client = new Client({ name: 'stdio-test', version: '1.0.0' }, {});
@@ -314,7 +436,8 @@ test('stdio transport: bin/am-mcp.js, am-mcp.mjs bundle, and am mcp CLI initiali
       assert.ok(read.contents[0].text.includes('id="am-mount"'));
     } finally {
       await client.close();
-      rmSync(home, { recursive: true, force: true });
+      await waitForBrokerCleanup(home);
+      cleanupHome(home);
     }
   }
 });
@@ -374,5 +497,349 @@ test('mcp-state helpers: pageId normalization, page lookup, state read/write/mer
     assert.equal(listedSent[0].hasPendingFeedback, false);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('shouldOpen is exported from src/page-io.js and re-exported from src/cli.js', () => {
+  assert.equal(typeof pageIoShouldOpen, 'function');
+  assert.equal(cliShouldOpen, pageIoShouldOpen);
+});
+
+test('broker tools: registers am_wait_reply, am_get_feedback, and app-only am_app_open_browser', async () => {
+  const home = makeHome();
+  const pair = await connectPair({ home });
+  try {
+    const { tools } = await pair.client.listTools();
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    assert.ok(byName.am_wait_reply);
+    assert.ok(byName.am_get_feedback);
+    assert.ok(byName.am_app_open_browser);
+    assert.equal(byName.am_wait_reply._meta?.ui?.visibility, undefined);
+    assert.equal(byName.am_get_feedback._meta?.ui?.visibility, undefined);
+    assert.deepEqual(byName.am_app_open_browser._meta?.ui?.visibility, ['app']);
+    assert.equal(pair.broker.connected, true);
+  } finally {
+    await pair.close();
+    assert.equal(pair.broker.closed, true);
+    cleanupHome(home);
+  }
+});
+
+test('am_render auto-open policy, ui:// text guidance, patch/open registration, and broker failure fallback', async () => {
+  const home = makeHome();
+  const openedUrls = [];
+  const baseEnv = makeIsolatedEnv(home, { CI: '', AM_NO_OPEN: '' });
+  const pair = await connectPair({
+    home,
+    uiCap: false,
+    env: baseEnv,
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const rendered = await pair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(rendered.isError, undefined);
+    const sc = rendered.structuredContent;
+    assert.match(sc.brokerUrl, /^http:\/\/127\.0\.0\.1:4321\/p\/tok\//);
+    assert.equal(sc.sessionId, 'stub-session');
+    assert.ok(sc.renderId);
+    assert.equal(sc.opened, true);
+    assert.deepEqual(openedUrls, [sc.brokerUrl]);
+
+    const noOpen = await pair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT, open: false } });
+    assert.equal(noOpen.structuredContent.opened, false);
+    assert.equal(openedUrls.length, 1);
+
+    const warnDraft = `---\ntitle: Warn Draft\nstyle: 80\n---\n\n## Intro\n\nThis very long sentence intentionally utilizes a large number of words and probably triggers a controlled writing style warning because it goes well beyond the standard twenty five word threshold limit.\n`;
+    const warned = await pair.client.callTool({ name: 'am_render', arguments: { draft: warnDraft } });
+    assert.equal(warned.structuredContent.opened, false);
+    assert.equal(openedUrls.length, 1);
+
+    const forced = await pair.client.callTool({ name: 'am_render', arguments: { draft: warnDraft, open: true } });
+    assert.equal(forced.structuredContent.opened, true);
+    assert.equal(openedUrls.length, 2);
+
+    const patched = await pair.client.callTool({
+      name: 'am_render',
+      arguments: { page_id: sc.pageId, panel: 'Option A', content: 'Updated comparison.' },
+    });
+    assert.equal(patched.structuredContent.opened, true);
+    assert.equal(patched.structuredContent.brokerUrl, sc.brokerUrl);
+    assert.equal(openedUrls.length, 3);
+
+    const reopened = await pair.client.callTool({ name: 'am_render', arguments: { page_id: sc.pageId } });
+    assert.equal(reopened.structuredContent.opened, true);
+    assert.equal(reopened.structuredContent.brokerUrl, sc.brokerUrl);
+    assert.equal(openedUrls.length, 4);
+  } finally {
+    await pair.close();
+  }
+
+  // CI / AM_NO_OPEN / config.open = false suppress auto-open unless open: true.
+  const ciPair = await connectPair({
+    home,
+    uiCap: false,
+    env: makeIsolatedEnv(home, { CI: 'true', AM_NO_OPEN: '' }),
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const res = await ciPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(res.structuredContent.opened, false);
+    assert.equal(openedUrls.length, 4);
+  } finally {
+    await ciPair.close();
+  }
+
+  const noOpenEnvPair = await connectPair({
+    home,
+    uiCap: false,
+    env: makeIsolatedEnv(home, { CI: '', AM_NO_OPEN: '1' }),
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const res = await noOpenEnvPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(res.structuredContent.opened, false);
+    assert.equal(openedUrls.length, 4);
+  } finally {
+    await noOpenEnvPair.close();
+  }
+
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ open: false }));
+  const cfgPair = await connectPair({
+    home,
+    uiCap: false,
+    env: baseEnv,
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const res = await cfgPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(res.structuredContent.opened, false);
+    assert.equal(openedUrls.length, 4);
+  } finally {
+    await cfgPair.close();
+    rmSync(join(home, 'config.json'), { force: true });
+  }
+
+  // Host-aware ui:// text guidance.
+  const antigravityPair = await connectPair({ home, uiCap: true, clientName: 'antigravity-ide' });
+  const codexPair = await connectPair({ home, uiCap: true, clientName: 'codex-cli' });
+  try {
+    const agRes = await antigravityPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    const agText = agRes.content.map((c) => c.text).join('\n');
+    assert.match(agText, /Interactive viewer opened in MCP App pane/);
+    assert.equal(agRes.structuredContent.opened, false);
+
+    const cxRes = await codexPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    const cxText = cxRes.content.map((c) => c.text).join('\n');
+    assert.match(cxText, /inline view/i);
+    assert.match(cxText, /am_wait_reply/);
+    assert.ok(cxText.includes(cxRes.structuredContent.brokerUrl));
+  } finally {
+    await antigravityPair.close();
+    await codexPair.close();
+  }
+
+  // Broker failure degrades gracefully with brokerUrl undefined and no tool error.
+  const failingBroker = makeStubBroker({
+    async connect() { throw new Error('spawn_denied'); },
+    async registerPage() { throw new Error('spawn_denied'); },
+  });
+  const failPair = await connectPair({ home, uiCap: false, env: baseEnv, brokerClient: failingBroker });
+  try {
+    const res = await failPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(res.isError, undefined);
+    assert.equal(res.structuredContent.brokerUrl, undefined);
+    assert.equal(res.structuredContent.opened, false);
+    assert.ok(res.structuredContent.renderId);
+  } finally {
+    await failPair.close();
+    cleanupHome(home);
+  }
+});
+
+test('am_app_open_browser: validates pageId, deduplicates renderId up to 200 entries, and always opens manual calls', async () => {
+  const home = makeHome();
+  const openedUrls = [];
+  const pair = await connectPair({
+    home,
+    uiCap: true,
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const bad = await pair.client.callTool({ name: 'am_app_open_browser', arguments: { pageId: '../nope' } });
+    assert.equal(bad.isError, true);
+
+    const rendered = await pair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    const { pageId, brokerUrl } = rendered.structuredContent;
+
+    const auto1 = await pair.client.callTool({ name: 'am_app_open_browser', arguments: { pageId, renderId: 'r-0' } });
+    assert.equal(auto1.isError, undefined);
+    assert.deepEqual(auto1.structuredContent, { opened: true, brokerUrl });
+    assert.equal(openedUrls.length, 1);
+
+    const auto2 = await pair.client.callTool({ name: 'am_app_open_browser', arguments: { pageId, renderId: 'r-0' } });
+    assert.deepEqual(auto2.structuredContent, { opened: false, brokerUrl });
+    assert.equal(openedUrls.length, 1);
+
+    const manual = await pair.client.callTool({ name: 'am_app_open_browser', arguments: { pageId } });
+    assert.deepEqual(manual.structuredContent, { opened: true, brokerUrl });
+    assert.equal(openedUrls.length, 2);
+
+    // Fill 200 more unique renderIds to evict 'r-0'.
+    for (let i = 1; i <= 200; i += 1) {
+      await pair.client.callTool({ name: 'am_app_open_browser', arguments: { pageId, renderId: `r-${i}` } });
+    }
+    assert.equal(openedUrls.length, 202);
+    const evicted = await pair.client.callTool({ name: 'am_app_open_browser', arguments: { pageId, renderId: 'r-0' } });
+    assert.deepEqual(evicted.structuredContent, { opened: true, brokerUrl });
+    assert.equal(openedUrls.length, 203);
+  } finally {
+    await pair.close();
+    cleanupHome(home);
+  }
+});
+
+test('am_wait_reply and am_get_feedback: handles defaults, progress heartbeats, received/done/timeout, and peek/drain', async () => {
+  const home = makeHome();
+  let lastWaitArgs = null;
+  let nextReply = { status: 'timeout', items: [] };
+  const broker = makeStubBroker({
+    async waitForReply(opts) {
+      lastWaitArgs = opts;
+      if (typeof opts.onHeartbeat === 'function') opts.onHeartbeat();
+      return nextReply;
+    },
+  });
+  const pair = await connectPair({ home, uiCap: false, brokerClient: broker });
+  try {
+    const rendered = await pair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    const { pageId, brokerUrl } = rendered.structuredContent;
+
+    const progressEvents = [];
+    const timedOut = await pair.client.callTool(
+      { name: 'am_wait_reply', arguments: { page_id: pageId } },
+      undefined,
+      { onprogress: (p) => { progressEvents.push(p); } },
+    );
+    assert.equal(timedOut.isError, undefined);
+    assert.equal(lastWaitArgs.timeoutMs, 600_000);
+    assert.equal(lastWaitArgs.pageId, pageId);
+    assert.equal(typeof lastWaitArgs.onHeartbeat, 'function');
+    assert.deepEqual(timedOut.structuredContent, { status: 'timeout', pageId, brokerUrl });
+    assert.ok(timedOut.content[0].text.includes('600s'));
+    assert.ok(timedOut.content[0].text.includes(brokerUrl));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(progressEvents.length, 1);
+    assert.equal(progressEvents[0].total, 600);
+    assert.equal(progressEvents[0].message, 'Waiting for browser feedback…');
+
+    nextReply = {
+      status: 'received',
+      items: [
+        { messageId: 'm1', pageId, markdown: '# Re: A\n\nLooks good.' },
+        { messageId: 'm2', pageId, markdown: '# Re: B\n\nShip it.' },
+      ],
+    };
+    const received = await pair.client.callTool({ name: 'am_wait_reply', arguments: { timeout_seconds: 30 } });
+    assert.equal(lastWaitArgs.timeoutMs, 30_000);
+    assert.equal(received.structuredContent.status, 'received');
+    assert.equal(received.structuredContent.items.length, 2);
+    assert.equal(received.content[0].text, '# Re: A\n\nLooks good.\n\n---\n\n# Re: B\n\nShip it.');
+
+    nextReply = { status: 'done', items: [{ messageId: 'm3', pageId, kind: 'done', markdown: '' }] };
+    const done = await pair.client.callTool({ name: 'am_wait_reply', arguments: { page_id: pageId, timeout_seconds: 5 } });
+    assert.equal(done.content[0].text, 'Reader finished reviewing without comments.');
+    assert.deepEqual(done.structuredContent, { status: 'done', pageId });
+
+    // Direct progress notification invocation test (swallows rejected sendNotification).
+    const emitted = [];
+    const directRes = await pair.waitReplyTool.handler(
+      { page_id: pageId, timeout_seconds: 42 },
+      {
+        _meta: { progressToken: 'pt-42' },
+        sendNotification: async (n) => {
+          emitted.push(n);
+          throw new Error('client disconnected');
+        },
+      },
+    );
+    assert.equal(directRes.structuredContent.status, 'done');
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].method, 'notifications/progress');
+    assert.equal(emitted[0].params.progressToken, 'pt-42');
+    assert.equal(emitted[0].params.total, 42);
+    assert.equal(emitted[0].params.message, 'Waiting for browser feedback…');
+
+    broker.queue.push(
+      { messageId: 'q1', pageId, markdown: 'Queued 1' },
+      { messageId: 'q2', pageId: 'other', markdown: 'Queued 2' },
+    );
+    const peeked = await pair.client.callTool({ name: 'am_get_feedback', arguments: { page_id: pageId, peek: true } });
+    assert.equal(peeked.structuredContent.count, 1);
+    assert.equal(peeked.content[0].text, 'Queued 1');
+    const drained = await pair.client.callTool({ name: 'am_get_feedback', arguments: { page_id: pageId } });
+    assert.equal(drained.structuredContent.count, 1);
+    const empty = await pair.client.callTool({ name: 'am_get_feedback', arguments: { page_id: pageId } });
+    assert.equal(empty.structuredContent.count, 0);
+  } finally {
+    await pair.close();
+    cleanupHome(home);
+  }
+});
+
+test('real broker integration: am_render registers live URL, POST wakes am_wait_reply, and am_get_feedback drains queued feedback', async () => {
+  const home = makeHome();
+  const env = makeIsolatedEnv(home, { CI: '', AM_NO_OPEN: '' });
+  const openedUrls = [];
+  const pair = await connectPair({
+    home,
+    uiCap: false,
+    env,
+    useRealBroker: true,
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const rendered = await pair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(rendered.isError, undefined);
+    const { pageId, brokerUrl, sessionId } = rendered.structuredContent;
+    assert.match(brokerUrl, /^http:\/\/127\.0\.0\.1:\d+\/p\/[^/]+\/.+\.html$/);
+    assert.ok(sessionId);
+    assert.deepEqual(openedUrls, [brokerUrl]);
+
+    const msgUrl = brokerUrl.replace('/p/', '/m/');
+    const waitPromise = pair.client.callTool({ name: 'am_wait_reply', arguments: { page_id: pageId, timeout_seconds: 10 } });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const post1 = await postJson(msgUrl, {
+      targetSessionId: sessionId,
+      messageId: 'live-1',
+      kind: 'panel',
+      panelId: 'option-a',
+      markdown: '# Re: Architecture Decision\n\nLive feedback item.',
+    });
+    assert.equal(post1.status, 200, post1.text);
+    assert.equal(post1.json.status, 'woke_waiter');
+
+    const reply = await waitPromise;
+    assert.equal(reply.structuredContent.status, 'received');
+    assert.equal(reply.content[0].text, '# Re: Architecture Decision\n\nLive feedback item.');
+
+    const post2 = await postJson(msgUrl, {
+      targetSessionId: sessionId,
+      messageId: 'live-2',
+      kind: 'batch',
+      markdown: '# Re: Architecture Decision\n\nQueued item.',
+    });
+    assert.equal(post2.status, 200, post2.text);
+    assert.equal(post2.json.status, 'queued');
+
+    const peek = await pair.client.callTool({ name: 'am_get_feedback', arguments: { page_id: pageId, peek: true } });
+    assert.equal(peek.structuredContent.count, 1);
+    const drained = await pair.client.callTool({ name: 'am_get_feedback', arguments: { page_id: pageId } });
+    assert.equal(drained.structuredContent.count, 1);
+    assert.equal(drained.content[0].text, '# Re: Architecture Decision\n\nQueued item.');
+  } finally {
+    await pair.close();
+    await waitForBrokerCleanup(home);
+    cleanupHome(home);
   }
 });
