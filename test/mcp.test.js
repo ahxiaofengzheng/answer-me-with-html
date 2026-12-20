@@ -197,6 +197,11 @@ test('MCP resources and tools: exposes viewer resource, aux_pane am_render, and 
     assert.equal(read.contents[0].mimeType, RESOURCE_MIME_TYPE);
     assert.ok(read.contents[0].text.includes('id="am-mount"'));
 
+    const instructions = pair.client.getInstructions();
+    assert.ok(instructions && instructions.includes('am_render'));
+    assert.match(instructions, /am_wait_reply/);
+    assert.match(instructions, /am_get_feedback/);
+
     const { tools } = await pair.client.listTools();
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
     assert.ok(byName.am_render);

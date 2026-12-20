@@ -55,6 +55,13 @@ const DEFAULT_SCRIPT_PATH = SELF_PATH.endsWith('am-mcp.mjs')
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 600;
 const MAX_OPENED_RENDER_IDS = 200;
 
+const SERVER_INSTRUCTIONS = [
+  'Use am_render for rich multi-section explanations, flows, comparisons, or interactive ask decisions.',
+  'When am_render opens a browser page (returns a brokerUrl without a native inline ui/message pane), share a brief summary with the clickable brokerUrl and call am_wait_reply({ page_id }) immediately unless open: false was requested.',
+  'Whenever the user says they submitted browser feedback or asks if you received their reply, call am_get_feedback immediately to drain queued items.',
+  'Do not duplicate interactive ask prompts with blocking terminal question tools when using am_render.',
+].join(' ');
+
 const errorResult = (text) => ({ isError: true, content: [{ type: 'text', text }] });
 
 function defaultOpenUrl(url) {
@@ -167,7 +174,10 @@ export function createMcpServer({
   brokerClient,
 } = {}) {
   const activeEnv = home ? { ...env, AM_HOME: home } : env;
-  const server = new McpServer({ name: 'answer-me-with-html', version });
+  const server = new McpServer(
+    { name: 'answer-me-with-html', version },
+    { instructions: SERVER_INSTRUCTIONS },
+  );
 
   let activeBroker = brokerClient ?? null;
   let lastBrokerUrl = null;
@@ -297,7 +307,7 @@ export function createMcpServer({
     'am_render',
     {
       title: 'Answer me with HTML',
-      description: 'Render an extended Markdown draft into a visual interactive HTML page, patch a single ## panel in place, or open an existing/latest rendered page inside the MCP App side pane or browser.',
+      description: 'Render an extended Markdown draft into a visual interactive HTML page, patch a single ## panel in place, or open an existing/latest rendered page inside the MCP App side pane or browser. On browser-delivery hosts (when brokerUrl is returned without native inline ui/message), call am_wait_reply({ page_id }) right after sharing the link unless open: false.',
       inputSchema: renderSchema,
       _meta: {
         ui: { resourceUri: VIEWER_URI },
@@ -549,7 +559,7 @@ export function createMcpServer({
     'am_wait_reply',
     {
       title: 'Wait for Browser Reply',
-      description: 'Wait for the reader to submit feedback or finish reviewing a rendered page in the browser. Emits progress heartbeats when a progressToken is supplied and returns non-error timeout status if no reply arrives in time.',
+      description: 'Wait for the reader to submit feedback or finish reviewing a rendered page in the browser. Always call right after am_render opens a browser page (unless open: false); emits progress heartbeats cleanly and returns non-error timeout status if no reply arrives in time.',
       inputSchema: z.object({
         page_id: z.string().optional().describe('Optional page identifier to wait for; omit to accept feedback from any page in this session.'),
         timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Maximum seconds to wait before returning timeout status (default 600).'),
@@ -625,7 +635,7 @@ export function createMcpServer({
     'am_get_feedback',
     {
       title: 'Get Queued Feedback',
-      description: 'Drain or peek queued browser feedback received for this session without waiting.',
+      description: 'Drain or peek queued browser feedback received for this session without waiting. Call this immediately whenever the user says they submitted comments/choices in the browser or asks if you received their feedback.',
       inputSchema: z.object({
         page_id: z.string().optional().describe('Optional page identifier to filter queued feedback.'),
         peek: z.boolean().optional().describe('When true, keep items in the queue after reading them.'),

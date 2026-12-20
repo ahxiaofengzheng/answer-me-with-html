@@ -51306,6 +51306,12 @@ var SELF_PATH = fileURLToPath3(import.meta.url);
 var DEFAULT_SCRIPT_PATH2 = SELF_PATH.endsWith("am-mcp.mjs") ? SELF_PATH : fileURLToPath3(new URL("../bin/am-mcp.js", import.meta.url));
 var DEFAULT_WAIT_TIMEOUT_SECONDS = 600;
 var MAX_OPENED_RENDER_IDS = 200;
+var SERVER_INSTRUCTIONS = [
+  "Use am_render for rich multi-section explanations, flows, comparisons, or interactive ask decisions.",
+  "When am_render opens a browser page (returns a brokerUrl without a native inline ui/message pane), share a brief summary with the clickable brokerUrl and call am_wait_reply({ page_id }) immediately unless open: false was requested.",
+  "Whenever the user says they submitted browser feedback or asks if you received their reply, call am_get_feedback immediately to drain queued items.",
+  "Do not duplicate interactive ask prompts with blocking terminal question tools when using am_render."
+].join(" ");
 var errorResult = (text2) => ({ isError: true, content: [{ type: "text", text: text2 }] });
 function defaultOpenUrl(url2) {
   if (typeof url2 !== "string" || !/^https?:\/\//.test(url2)) return false;
@@ -51408,7 +51414,10 @@ function createMcpServer({
   brokerClient
 } = {}) {
   const activeEnv = home ? { ...env, AM_HOME: home } : env;
-  const server = new McpServer({ name: "answer-me-with-html", version: version2 });
+  const server = new McpServer(
+    { name: "answer-me-with-html", version: version2 },
+    { instructions: SERVER_INSTRUCTIONS }
+  );
   let activeBroker = brokerClient ?? null;
   let lastBrokerUrl = null;
   const brokerUrlByPage = /* @__PURE__ */ new Map();
@@ -51530,7 +51539,7 @@ function createMcpServer({
     "am_render",
     {
       title: "Answer me with HTML",
-      description: "Render an extended Markdown draft into a visual interactive HTML page, patch a single ## panel in place, or open an existing/latest rendered page inside the MCP App side pane or browser.",
+      description: "Render an extended Markdown draft into a visual interactive HTML page, patch a single ## panel in place, or open an existing/latest rendered page inside the MCP App side pane or browser. On browser-delivery hosts (when brokerUrl is returned without native inline ui/message), call am_wait_reply({ page_id }) right after sharing the link unless open: false.",
       inputSchema: renderSchema,
       _meta: {
         ui: { resourceUri: VIEWER_URI },
@@ -51771,7 +51780,7 @@ function createMcpServer({
     "am_wait_reply",
     {
       title: "Wait for Browser Reply",
-      description: "Wait for the reader to submit feedback or finish reviewing a rendered page in the browser. Emits progress heartbeats when a progressToken is supplied and returns non-error timeout status if no reply arrives in time.",
+      description: "Wait for the reader to submit feedback or finish reviewing a rendered page in the browser. Always call right after am_render opens a browser page (unless open: false); emits progress heartbeats cleanly and returns non-error timeout status if no reply arrives in time.",
       inputSchema: external_exports.object({
         page_id: external_exports.string().optional().describe("Optional page identifier to wait for; omit to accept feedback from any page in this session."),
         timeout_seconds: external_exports.number().int().min(1).max(3600).optional().describe("Maximum seconds to wait before returning timeout status (default 600).")
@@ -51843,7 +51852,7 @@ function createMcpServer({
     "am_get_feedback",
     {
       title: "Get Queued Feedback",
-      description: "Drain or peek queued browser feedback received for this session without waiting.",
+      description: "Drain or peek queued browser feedback received for this session without waiting. Call this immediately whenever the user says they submitted comments/choices in the browser or asks if you received their feedback.",
       inputSchema: external_exports.object({
         page_id: external_exports.string().optional().describe("Optional page identifier to filter queued feedback."),
         peek: external_exports.boolean().optional().describe("When true, keep items in the queue after reading them.")
