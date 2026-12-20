@@ -5,6 +5,7 @@ import {
   openSync,
   closeSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -22,7 +23,67 @@ const MAX_WORKSPACES = 50;
 
 const normalizeForCompare = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
 const samePath = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
-const isDir = (p) => Boolean(statSync(p, { throwIfNoEntry: false })?.isDirectory());
+
+function isDir(p) {
+  const info = lstatSync(p, { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
+}
+
+function tryRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function homeCandidates(env = process.env) {
+  return [homedir(), env?.HOME, env?.USERPROFILE]
+    .filter((v) => typeof v === 'string' && v.trim() !== '')
+    .map((v) => resolve(v.trim()));
+}
+
+function buildExcludedSet(env = process.env) {
+  const homes = homeCandidates(env);
+  const temps = [tmpdir(), env?.TMPDIR, env?.TEMP, env?.TMP, tempHome(env), tempHome()]
+    .filter((v) => typeof v === 'string' && v.trim() !== '')
+    .map((v) => v.trim());
+  const system = [
+    env?.SystemRoot,
+    process.env.SystemRoot,
+    '/usr',
+    '/etc',
+    '/Windows',
+    ...(process.platform === 'win32' ? ['C:\\Windows'] : []),
+  ].filter((v) => typeof v === 'string' && v.trim() !== '');
+
+  const candidates = [
+    ...homes,
+    ...homes.flatMap((h) => [join(h, 'Desktop'), join(h, 'Downloads')]),
+    amHome(env),
+    ...temps,
+    ...system,
+  ];
+  const excludedSet = new Set();
+  for (const candidate of candidates) {
+    const res = resolve(candidate);
+    excludedSet.add(normalizeForCompare(res));
+    const real = tryRealpath(res);
+    if (real) excludedSet.add(normalizeForCompare(real));
+  }
+  return excludedSet;
+}
+
+function isExcludedWithSet(dir, excludedSet) {
+  if (!dir || typeof dir !== 'string') return true;
+  const resolved = resolve(dir);
+  const real = tryRealpath(resolved);
+  for (const form of [resolved, real].filter(Boolean)) {
+    if (samePath(form, parse(form).root)) return true;
+    if (excludedSet.has(normalizeForCompare(form))) return true;
+  }
+  return false;
+}
 
 // Check that <root>/.answer-me-with-html is absent or a real non-symlink directory.
 function hasValidWorkspaceSlot(root) {
@@ -39,35 +100,21 @@ function hasExistingWorkspaceSlot(root) {
 /** Return true when dir is a filesystem, home, Desktop, Downloads, temp, or system bare root that must never host .answer-me-with-html. */
 export function isExcludedWorkspaceRoot(dir, env = process.env) {
   if (!dir || typeof dir !== 'string') return true;
-  const resolved = resolve(dir);
-  const home = homedir();
-  const candidates = [
-    parse(resolved).root,
-    home,
-    join(home, 'Desktop'),
-    join(home, 'Downloads'),
-    amHome(env),
-    tempHome(env),
-    tempHome(),
-    tmpdir(),
-    env?.SystemRoot,
-    '/usr',
-    '/etc',
-    'C:\\Windows',
-  ].filter(Boolean);
-  const norm = normalizeForCompare(resolved);
-  return candidates.some((c) => normalizeForCompare(c) === norm);
+  return isExcludedWithSet(dir, buildExcludedSet(env));
 }
 
-// Walk upward from an existing directory looking for .git (directory or worktree file), stopping strictly before homedir() and excluded roots.
+// Walk upward from an existing directory looking for .git (directory or worktree file), stopping strictly before home and excluded roots.
 function findGitRootRaw(startDir, env = process.env) {
   let cur = resolve(startDir);
-  if (!isDir(cur)) return null;
-  const home = resolve(homedir());
+  if (!statSync(cur, { throwIfNoEntry: false })?.isDirectory()) return null;
+  const homes = homeCandidates(env);
+  const excludedSet = buildExcludedSet(env);
   while (true) {
-    if (isExcludedWorkspaceRoot(cur, env) || samePath(cur, home)) return null;
-    const gitStat = lstatSync(join(cur, '.git'), { throwIfNoEntry: false });
-    if (gitStat && (gitStat.isDirectory() || gitStat.isFile())) return cur;
+    if (isExcludedWithSet(cur, excludedSet) || homes.some((h) => samePath(cur, h))) return null;
+    if (isDir(cur)) {
+      const gitStat = lstatSync(join(cur, '.git'), { throwIfNoEntry: false });
+      if (gitStat && (gitStat.isDirectory() || gitStat.isFile())) return cur;
+    }
     const parent = dirname(cur);
     if (parent === cur) return null;
     cur = parent;
@@ -173,7 +220,7 @@ export function ensureWorkspacePagesDir(workspaceRoot, env = process.env) {
 
 /** Return the 12-char lowercase hex SHA-256 key for a workspace root path. */
 export function workspaceKey(workspaceRoot) {
-  return createHash('sha256').update(resolve(workspaceRoot)).digest('hex').slice(0, 12);
+  return createHash('sha256').update(normalizeForCompare(workspaceRoot)).digest('hex').slice(0, 12);
 }
 
 /** Return the path to <amHome>/workspaces.json. */
@@ -191,11 +238,12 @@ export function readWorkspaceIndex(env = process.env) {
     return [];
   }
   const entries = Array.isArray(raw?.workspaces) ? raw.workspaces : [];
+  const excludedSet = buildExcludedSet(env);
   const byPath = new Map();
   for (const entry of entries) {
     if (!entry || typeof entry.root !== 'string' || !entry.root.trim()) continue;
     const root = resolve(entry.root);
-    if (isExcludedWorkspaceRoot(root, env) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
+    if (isExcludedWithSet(root, excludedSet) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
     const lastUsedAt = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : 0;
     const id = normalizeForCompare(root);
     const prev = byPath.get(id);
@@ -287,8 +335,8 @@ export function workspaceRootFromPagePath(filePath, env = process.env) {
   if (!workspaceRoot || samePath(workspaceRoot, workspacePagesRoot)) return null;
   if (isExcludedWorkspaceRoot(workspaceRoot, env)) return null;
 
-  const rootStat = statSync(workspaceRoot, { throwIfNoEntry: false });
-  if (rootStat && !rootStat.isDirectory()) return null;
+  const rootStat = lstatSync(workspaceRoot, { throwIfNoEntry: false });
+  if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) return null;
   const pagesStat = lstatSync(workspacePagesRoot, { throwIfNoEntry: false });
   if (pagesStat && (pagesStat.isSymbolicLink() || !pagesStat.isDirectory())) return null;
   const sessionStat = lstatSync(sessionDir, { throwIfNoEntry: false });

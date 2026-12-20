@@ -59,9 +59,16 @@ beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'am-ws-'));
   savedHome = HOME_VARS.map((k) => process.env[k]);
   fakeHome = join(tmp, 'home');
+  const customTmp = join(tmp, 'tmp');
   mkdirSync(fakeHome, { recursive: true });
+  mkdirSync(customTmp, { recursive: true });
   for (const k of HOME_VARS) process.env[k] = fakeHome;
-  env = { AM_HOME: join(tmp, 'am-home') };
+  env = {
+    AM_HOME: join(tmp, 'am-home'),
+    TEMP: customTmp,
+    TMP: customTmp,
+    TMPDIR: customTmp,
+  };
 });
 
 afterEach(() => {
@@ -86,11 +93,30 @@ test('isExcludedWorkspaceRoot: excludes bare filesystem, home, Desktop, Download
     tmpdir(),
     '/usr',
     '/etc',
-    'C:\\Windows',
+    '/Windows',
+    ...(isWin ? ['C:\\Windows'] : []),
   ]) {
     assert.equal(isExcludedWorkspaceRoot(excluded, env), true, `expected excluded: ${excluded}`);
   }
   assert.equal(isExcludedWorkspaceRoot(join(tmp, 'sysroot'), { ...env, SystemRoot: join(tmp, 'sysroot') }), true);
+
+  // Respects env.HOME / env.USERPROFILE / env.TMPDIR / env.TEMP / env.TMP overrides without mutating process.env
+  const altHome = join(tmp, 'alt-home');
+  const altUserProfile = join(tmp, 'alt-profile');
+  const altTmpDir = join(tmp, 'alt-tmpdir');
+  const altEnv = { ...env, HOME: altHome, USERPROFILE: altUserProfile, TMPDIR: altTmpDir };
+  for (const excluded of [
+    altHome,
+    join(altHome, 'Desktop'),
+    join(altHome, 'Downloads'),
+    altUserProfile,
+    join(altUserProfile, 'Desktop'),
+    join(altUserProfile, 'Downloads'),
+    altTmpDir,
+  ]) {
+    assert.equal(isExcludedWorkspaceRoot(excluded, altEnv), true, `expected excluded via env override: ${excluded}`);
+  }
+
   if (isWin) {
     assert.equal(isExcludedWorkspaceRoot(tmpdir().toLowerCase(), env), true);
     assert.equal(isExcludedWorkspaceRoot(tmpdir().toUpperCase(), env), true);
@@ -128,11 +154,18 @@ test('resolveWorkspaceRoot: returns null for non-.git directories in tmpdir, hom
   assert.equal(resolveWorkspaceRoot({ cwd: parse(tmp).root, env }), null);
 });
 
-test('resolveWorkspaceRoot: stops strictly before homedir even when homedir contains .git', () => {
+test('resolveWorkspaceRoot: stops strictly before homedir and env.HOME/USERPROFILE even when they contain .git', () => {
   mkdirSync(join(homedir(), '.git'), { recursive: true });
   const child = join(homedir(), 'notes', 'sub');
   mkdirSync(child, { recursive: true });
   assert.equal(resolveWorkspaceRoot({ cwd: child, env }), null);
+
+  const envHome = join(tmp, 'env-home');
+  const envChild = join(envHome, 'notes', 'sub');
+  mkdirSync(join(envHome, '.git'), { recursive: true });
+  mkdirSync(envChild, { recursive: true });
+  assert.equal(resolveWorkspaceRoot({ cwd: envChild, env: { ...env, HOME: envHome } }), null);
+  assert.equal(resolveWorkspaceRoot({ cwd: envChild, env: { ...env, USERPROFILE: envHome } }), null);
 });
 
 test('resolveWorkspaceRoot: rejects repo whose .answer-me-with-html is a regular file', () => {
@@ -169,7 +202,7 @@ test('resolveWorkspaceRoot: explicit projectDir walks up to .git, allows non-exc
   assert.equal(resolveWorkspaceRoot({ projectDir: join(tmp, 'does-not-exist'), cwd: repo, env }), null);
   assert.equal(resolveWorkspaceRoot({ projectDir: filePath, cwd: repo, env }), null);
   for (const excluded of [homedir(), join(homedir(), 'Desktop'), join(homedir(), 'Downloads'), tempHome(env), tmpdir()]) {
-    mkdirSync(excluded, { recursive: true });
+    mkdirSync(excluded, { recursive: true, mode: 0o700 });
     assert.equal(resolveWorkspaceRoot({ projectDir: excluded, cwd: repo, env }), null);
   }
 });
@@ -255,9 +288,17 @@ test('workspaceKey, registerWorkspace, readWorkspaceIndex, workspaceForKey: dedu
   ensureWorkspacePagesDir(repoA);
   ensureWorkspacePagesDir(repoB);
 
-  const expectedKeyA = createHash('sha256').update(resolve(repoA)).digest('hex').slice(0, 12);
+  const expectedKeyA = createHash('sha256')
+    .update(isWin ? resolve(repoA).toLowerCase() : resolve(repoA))
+    .digest('hex')
+    .slice(0, 12);
   assert.equal(workspaceKey(repoA), expectedKeyA);
   assert.match(workspaceKey(repoA), /^[a-f0-9]{12}$/);
+  if (isWin) {
+    const lowerDrive = resolve(repoA).replace(/^[A-Z]:/, (m) => m.toLowerCase());
+    const upperDrive = resolve(repoA).replace(/^[a-z]:/, (m) => m.toUpperCase());
+    assert.equal(workspaceKey(lowerDrive), workspaceKey(upperDrive));
+  }
   assert.equal(workspaceIndexPath(env), join(env.AM_HOME, 'workspaces.json'));
 
   // Refuses when AM_NO_WORKSPACE_INDEX=1, excluded root, or missing .answer-me-with-html
@@ -307,6 +348,11 @@ test('workspaceKey, registerWorkspace, readWorkspaceIndex, workspaceForKey: dedu
   ensureWorkspacePagesDir(extra);
   assert.equal(workspaceForKey(workspaceKey(extra), env), null);
   assert.equal(workspaceForKey(workspaceKey(extra), env, [extra]), resolve(extra));
+  if (isWin) {
+    const lowerExtra = resolve(extra).replace(/^[A-Z]:/, (m) => m.toLowerCase());
+    assert.equal(workspaceForKey(workspaceKey(lowerExtra), env), null);
+    assert.equal(workspaceForKey(workspaceKey(lowerExtra), env, [extra]), resolve(extra));
+  }
   assert.equal(workspaceForKey(capped[0].key, env), capped[0].root);
   assert.equal(workspaceForKey('000000000000', env), null);
 });
@@ -347,7 +393,7 @@ test('workspaceRootFromPagePath: matches 2-level workspace session pages and rej
   assert.equal(workspaceRootFromPagePath(homePage, env), null);
 });
 
-test('workspaceRootFromPagePath: rejects symlinked session directory', { skip: skipDirLinks }, () => {
+test('workspaceRootFromPagePath: rejects symlinked session directory and symlinked workspaceRoot', { skip: skipDirLinks }, () => {
   const repo = join(tmp, 'page-link-repo');
   const wsRoot = join(repo, '.answer-me-with-html');
   mkdirSync(wsRoot, { recursive: true });
@@ -357,4 +403,22 @@ test('workspaceRootFromPagePath: rejects symlinked session directory', { skip: s
   makeDirLink(linkTarget, linkSession);
   writeFileSync(join(linkTarget, '01-linked.html'), '<html></html>');
   assert.equal(workspaceRootFromPagePath(join(linkSession, '01-linked.html'), env), null);
+
+  // Symlinked workspaceRoot targeting homedir() is excluded via realpathSync and rejected via lstatSync
+  const linkToHome = join(tmp, 'link-to-home');
+  makeDirLink(homedir(), linkToHome);
+  assert.equal(isExcludedWorkspaceRoot(linkToHome, env), true);
+  const homePageViaLink = join(linkToHome, '.answer-me-with-html', '2026-12-20-topic', '01-overview.html');
+  assert.equal(workspaceRootFromPagePath(homePageViaLink, env), null);
+
+  // Symlinked workspaceRoot targeting a valid repo is rejected as symlinked root
+  const realRepo = join(tmp, 'real-target-repo');
+  mkdirSync(join(realRepo, '.answer-me-with-html', '2026-12-20-topic'), { recursive: true });
+  const linkToRepo = join(tmp, 'link-to-repo');
+  makeDirLink(realRepo, linkToRepo);
+  assert.equal(
+    workspaceRootFromPagePath(join(linkToRepo, '.answer-me-with-html', '2026-12-20-topic', '01-overview.html'), env),
+    null,
+  );
+  assert.equal(resolveWorkspaceRoot({ projectDir: linkToRepo, cwd: tmp, env }), null);
 });
