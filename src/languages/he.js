@@ -40,6 +40,7 @@ export default {
       raw: 'הצגת הטקסט שיועתק', preview: 'תצוגה מקדימה',
       send: 'שליחה', sendAll: 'שליחת הכל', sending: 'שולח…', sent: 'נשלח ✓', allSent: 'הכל נשלח ✓', sendFailed: 'השליחה נכשלה',
       sentQueued: 'ממתין בתור (הסוכן לא בהמתנה)', allQueued: 'ממתין בתור — בקשו מהסוכן לקרוא משוב',
+      clearAll: 'ניקוי הכל', clearConfirm: 'לחצו שוב לניקוי',
       sendTo: 'שליחה אל', targetOffline: 'סשן היעד לא מחובר', noTargets: 'אין סשנים פעילים',
       doneReading: 'סיימתי', doneSent: 'סיימתי ✓',
       hintMcp: 'שלחו ישירות לשיחה עם הסוכן, או העתיקו כ-Markdown.',

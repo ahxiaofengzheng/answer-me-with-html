@@ -268,7 +268,7 @@ test('reply: every language labels direct send actions, quote controls, MCP hint
     for (const key of [
       'send', 'sendAll', 'sending', 'sent', 'allSent', 'sendFailed', 'hintMcp', 'quote', 'removeQuote',
       'sendTo', 'targetOffline', 'noTargets', 'doneReading', 'doneSent', 'hintBroker',
-      'sentQueued', 'allQueued',
+      'sentQueued', 'allQueued', 'clearAll', 'clearConfirm',
     ]) {
       assert.equal(typeof labels.reply[key], 'string', `${id} reply.${key}`);
       assert.ok(labels.reply[key].trim().length > 0, `${id} reply.${key} non-empty`);
@@ -786,8 +786,9 @@ test('reply runtime: Done/batch error timers stay separated without duplicate su
             else if (sel === 'h2' && child.tagName === 'H2') hits.push(child);
             else if (sel === '.am-reply-bar' && child.className.includes('am-reply-bar')) hits.push(child);
             else if (sel === '.am-reply-bar-count' && child.className.includes('am-reply-bar-count')) hits.push(child);
-            else if (sel === '.am-btn--done' && child.className.includes('am-btn--done')) hits.push(child);
-            else if (sel === '.am-btn--reply' && child.className.includes('am-btn--reply')) hits.push(child);
+            else if (sel === '.am-btn--done' && child.className.split(/\s+/).includes('am-btn--done')) hits.push(child);
+            else if (sel === '.am-btn--reply-clear' && child.className.split(/\s+/).includes('am-btn--reply-clear')) hits.push(child);
+            else if (sel === '.am-btn--reply' && child.className.split(/\s+/).includes('am-btn--reply')) hits.push(child);
             else if (sel === '.am-target-select' && child.className.includes('am-target-select')) hits.push(child);
             else if (sel === '.am-panel' && child.className.includes('am-panel')) hits.push(child);
             else if (sel === '.am-ask' && child.className.includes('am-ask')) hits.push(child);
@@ -942,6 +943,7 @@ test('reply runtime: Done/batch error timers stay separated without duplicate su
   const bar = body.querySelector('.am-reply-bar');
   const summary = bar.querySelector('.am-reply-bar-count');
   const doneBtn = bar.querySelector('.am-btn--done');
+  const clearBtn = bar.querySelector('.am-btn--reply-clear');
   const barSend = bar.querySelector('.am-btn--reply');
   const targetSelect = bar.querySelector('.am-target-select');
   const commentInput = panel.querySelector('.am-comment-input');
@@ -1019,6 +1021,29 @@ test('reply runtime: Done/batch error timers stay separated without duplicate su
   assert.equal(summary.classList.contains('is-queued'), true);
   assert.equal(doneBtn.hidden, false);
   assert.equal(doneBtn.disabled, false);
+  assert.equal(clearBtn.hidden, false);
+
+  // Clicking Clear all once clears already-sent replies immediately (no confirmation prompt needed).
+  await clearBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commentInput.value, '');
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(summary.hidden, true);
+  assert.equal(doneBtn.hidden, false);
+
+  // With unsent draft text, Clear all arms on first click and clears on second click.
+  commentInput.value = 'Unsent draft';
+  await commentInput.dispatch('input');
+  assert.equal(clearBtn.hidden, false);
+  await clearBtn.click();
+  assert.equal(clearBtn.textContent, en.ui.reply.clearConfirm);
+  assert.equal(clearBtn.classList.contains('is-armed'), true);
+  assert.equal(commentInput.value, 'Unsent draft');
+  await clearBtn.click();
+  assert.equal(commentInput.value, '');
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(clearBtn.classList.contains('is-armed'), false);
+  assert.equal(clearBtn.textContent, en.ui.reply.clearAll);
 
   // 3. Target switch mid-flight during sendingDone resets Done button instead of marking Done ✓.
   let resolveDone;

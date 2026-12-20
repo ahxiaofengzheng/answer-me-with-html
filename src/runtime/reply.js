@@ -31,10 +31,12 @@ if (replyBtn) {
   const panelControllers = new Map();
   const panelSyncs = [];
   const panelErrorClearers = [];
+  const panelResetters = [];
   // The bar is built below with the sheet; the handlers that change the counts only call this.
   let refreshBar = () => {};
   let resetDone = () => {};
   let resetBatchError = () => {};
+  let resetClear = () => {};
   // The textarea a failed copy keeps selected, so the reader can still use the keyboard shortcut.
   let stuck = null;
 
@@ -115,6 +117,7 @@ if (replyBtn) {
     resetBatchError();
     for (const clear of panelErrorClearers) clear();
     resetDone();
+    resetClear();
     renderTargetSelects();
     refreshBar();
   };
@@ -195,6 +198,7 @@ if (replyBtn) {
       if (e?.target?.closest?.('.am-ask-preview')) return;
       touched.add(ask);
       batchQueued = false;
+      resetClear();
       if (doneMarked) resetDone();
       save();
       refreshBar();
@@ -288,13 +292,24 @@ if (replyBtn) {
       if (!sendingOne) sendOne.textContent = ui.send;
       syncPanel();
     };
-    panelSyncs.push(syncPanel);
-    panelErrorClearers.push(clearPanelError);
-
     const show = (open) => {
       wrap.hidden = !open;
       btn.setAttribute('aria-expanded', String(open));
     };
+    const resetPanel = () => {
+      clearTimeout(failTimer);
+      panelError = '';
+      panelQueued = false;
+      box.value = '';
+      btn.classList.remove('am-comment-btn--on');
+      show(Boolean(ui.commentsOpen));
+      if (!sendingOne) sendOne.textContent = ui.send;
+      syncPanel();
+    };
+    panelSyncs.push(syncPanel);
+    panelErrorClearers.push(clearPanelError);
+    panelResetters.push(resetPanel);
+
     btn.addEventListener('click', () => {
       show(wrap.hidden);
       if (!wrap.hidden) editor.focus();
@@ -303,6 +318,7 @@ if (replyBtn) {
       if (!box.value.trim() && sent.comments[id]) delete sent.comments[id];
       if (box.value !== (sent.comments[id] ?? '')) panelQueued = false;
       batchQueued = false;
+      resetClear();
       if (panelError) {
         clearTimeout(failTimer);
         panelError = '';
@@ -649,15 +665,60 @@ if (replyBtn) {
   summary.setAttribute('aria-live', 'polite');
   const preview = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn', textContent: ui.preview });
   const barCopy = Object.assign(document.createElement('button'), { type: 'button', className: canSend ? 'am-btn' : 'am-btn am-btn--reply', textContent: ui.copy });
+  const barClear = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--reply-clear', textContent: ui.clearAll, hidden: true });
   const barSend = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--reply', textContent: ui.sendAll, hidden: !canSend });
   preview.addEventListener('click', open);
   barCopy.addEventListener('click', () => copyText(canSend ? (composePending().text || compose()) : compose(), barCopy));
+
+  let clearTimer = null;
+  let clearArmed = false;
+  const hasReplyInputs = () => touched.size > 0 || [...boxes.values()].some((box) => box.value.trim());
+  const hasUnsentReplies = () => {
+    if (!hasReplyInputs()) return false;
+    if (!canSend) return true;
+    const pending = computePending({ ...collectData(), sent });
+    return pending.decisions.length > 0 || pending.comments.length > 0;
+  };
+  resetClear = () => {
+    if (clearTimer !== null) clearTimeout(clearTimer);
+    clearTimer = null;
+    clearArmed = false;
+    barClear.classList.remove('is-armed');
+    barClear.textContent = ui.clearAll;
+  };
+  const clearAllReplies = () => {
+    if (sendingAll) return;
+    for (const ask of asks) {
+      for (const input of inputsOf(ask)) input.checked = false;
+    }
+    touched.clear();
+    for (const fn of panelResetters) fn();
+    sent = normalizeSent({ remarks: sent.remarks });
+    resetBatchError();
+    resetDone();
+    resetClear();
+    if (sheet.open) sheet.close ? sheet.close() : sheet.removeAttribute('open');
+    save({ immediate: true });
+    refreshBar();
+  };
+  barClear.addEventListener('click', () => {
+    if (sendingAll || !hasReplyInputs()) return;
+    if (hasUnsentReplies() && !clearArmed) {
+      clearArmed = true;
+      barClear.classList.add('is-armed');
+      barClear.textContent = ui.clearConfirm;
+      clearTimer = setTimeout(resetClear, 4000);
+      return;
+    }
+    clearAllReplies();
+  });
+
   if (brokerDelivery) {
     doneBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--done', textContent: ui.doneReading });
-    bar.append(makeTargetControl('bar'), summary, preview, barCopy, barSend, doneBtn);
+    bar.append(makeTargetControl('bar'), summary, preview, barCopy, barClear, barSend, doneBtn);
     renderTargetSelects();
   } else {
-    bar.append(summary, preview, barCopy, barSend);
+    bar.append(summary, preview, barCopy, barClear, barSend);
   }
   document.body.append(bar);
 
@@ -804,6 +865,10 @@ if (replyBtn) {
 
   // The bar shows only the counts that are above zero, and only once there is any input at all (or always in broker mode for target + Done).
   refreshBar = () => {
+    const canClear = hasReplyInputs();
+    barClear.hidden = !canClear;
+    barClear.disabled = sendingAll;
+    if (!canClear && clearArmed) resetClear();
     if (canSend) {
       const pending = computePending({ ...collectData(), sent });
       const counts = {

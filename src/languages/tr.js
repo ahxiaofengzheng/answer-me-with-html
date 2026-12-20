@@ -27,6 +27,7 @@ export default {
       raw: 'Kopyalanacak metni göster', preview: 'Önizleme',
       send: 'Gönder', sendAll: 'Tümünü gönder', sending: 'Gönderiliyor…', sent: 'Gönderildi ✓', allSent: 'Tümü gönderildi ✓', sendFailed: 'Gönderilemedi',
       sentQueued: 'Kuyruğa alındı (oturum beklemiyor)', allQueued: 'Kuyruğa alındı — sohbette Agent’a bildiriniz',
+      clearAll: 'Tümünü temizle', clearConfirm: 'Temizlemek için tekrar tıklayın',
       sendTo: 'Şuraya gönder', targetOffline: 'Hedef oturum çevrimdışı', noTargets: 'Etkin oturum yok',
       doneReading: 'Tamamlandı', doneSent: 'Tamamlandı ✓',
       hintMcp: 'Doğrudan Agent sohbetine gönderin veya Markdown olarak kopyalayın.',

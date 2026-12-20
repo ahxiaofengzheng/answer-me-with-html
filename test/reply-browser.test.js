@@ -1408,6 +1408,34 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
       doneHidden: document.querySelector('.am-btn--done').hidden,
     })`);
     assert.deepEqual(queuedState, { isQueuedClass: true, isSentClass: false, doneHidden: false });
+
+    // Clear all removes sent picks and comments in one click when nothing is unsent, and survives Page.reload.
+    assert.equal(await evaluate(`document.querySelector('.am-btn--reply-clear').hidden`), false, 'Clear all visible when sent content exists');
+    await evaluate(`document.querySelector('.am-btn--reply-clear').click()`);
+    assert.ok(await waitFor(() => evaluate(`document.querySelector('.am-btn--reply-clear').hidden === true && document.querySelector('#panel-C .am-comment-input').value === ''`)), 'Clear all emptied comment boxes and hid button');
+    assert.ok(await waitFor(() => {
+      const st = readMcpState('broker-e2e', { ...process.env, AM_HOME: home });
+      return st && Object.keys(st.reply?.comments ?? {}).length === 0 && st.reply?.asks?.['Which cache do we use?']?.picked?.length === 0;
+    }, 4000), 'immediate PUT /r/ persisted cleared state');
+
+    const clearedReload = cdp.once('Page.loadEventFired');
+    await send('Page.reload', {});
+    await clearedReload;
+    assert.ok(await waitFor(() => evaluate(`document.querySelectorAll('.am-reply-bar .am-target-select option').length >= 1`)));
+    const afterClearReload = await evaluate(`({
+      memcached: document.querySelector('input[value="Memcached"]').checked,
+      noteA: document.querySelector('#panel-A .am-comment-input').value,
+      noteC: document.querySelector('#panel-C .am-comment-input').value,
+      clearHidden: document.querySelector('.am-btn--reply-clear').hidden,
+      doneHidden: document.querySelector('.am-btn--done').hidden,
+    })`);
+    assert.deepEqual(afterClearReload, {
+      memcached: false,
+      noteA: '',
+      noteC: '',
+      clearHidden: true,
+      doneHidden: false,
+    });
   } finally {
     await codex?.close();
     await dsh?.close();
