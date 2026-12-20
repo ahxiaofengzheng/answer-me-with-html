@@ -234,6 +234,23 @@ test('renderBrowserFallback: renders launcher card, deduplicates auto-open per r
     openedRenderIds: seen,
   });
   assert.ok(mount.children[0].children.some((n) => /could not open/i.test(n.textContent)));
+
+  // When autoOpen is false, do not auto-open or claim "Opened in browser", while manual button still opens.
+  const suppressedCalls = [];
+  await renderBrowserFallback({
+    doc,
+    mount,
+    payload: { pageId: 'demo', title: 'Quiet Page', renderId: 'r-suppressed', autoOpen: false },
+    openBrowser: async (args) => { suppressedCalls.push(args); return { opened: true }; },
+    openedRenderIds: seen,
+  });
+  const sCard = mount.children[0];
+  assert.equal(sCard.children.find((n) => n.tagName === 'H2')?.textContent, 'Open in browser');
+  assert.match(sCard.children.find((n) => n.tagName === 'P')?.textContent, /is ready in your browser/);
+  assert.equal(suppressedCalls.length, 0);
+  sCard.children.find((n) => n.tagName === 'BUTTON').click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(suppressedCalls, [{ pageId: 'demo' }]);
 });
 
 test('viewer.js: routes !hostCaps?.message to renderBrowserFallback and preserves interactive path', () => {

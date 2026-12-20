@@ -28,13 +28,17 @@ export function renderBrowserFallback({
     card.style.cssText = 'max-width:680px;margin:32px auto;padding:24px;border:1px solid var(--color-border-primary,#d4d4d8);border-radius:10px;background:var(--color-background-secondary,#fafafa);color:var(--color-text-primary,#18181b);';
   }
 
+  const autoOpenAllowed = payload.autoOpen !== false;
+
   const heading = doc.createElement('h2');
-  heading.textContent = 'Opened in browser';
+  heading.textContent = autoOpenAllowed ? 'Opened in browser' : 'Open in browser';
   if (heading.style) heading.style.cssText = 'margin:0 0 8px;font-size:18px;';
 
   const desc = doc.createElement('p');
   const label = payload.title ? `"${payload.title}"` : 'This page';
-  desc.textContent = `${label} opened in your default browser for interactive review and feedback.`;
+  desc.textContent = autoOpenAllowed
+    ? `${label} opened in your default browser for interactive review and feedback.`
+    : `${label} is ready in your browser for interactive review and feedback.`;
   if (desc.style) desc.style.cssText = 'margin:0 0 16px;color:var(--color-text-secondary,#52525b);line-height:1.5;';
 
   const status = doc.createElement('p');
@@ -67,7 +71,7 @@ export function renderBrowserFallback({
   card.append(heading, desc, btn, status);
   mount.append(card);
 
-  if (payload.renderId && typeof openBrowser === 'function' && !rememberRenderId(openedRenderIds, payload.renderId)) {
+  if (autoOpenAllowed && payload.renderId && typeof openBrowser === 'function' && !rememberRenderId(openedRenderIds, payload.renderId)) {
     return runOpen({ pageId: payload.pageId, renderId: payload.renderId });
   }
   return null;

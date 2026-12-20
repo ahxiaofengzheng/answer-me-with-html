@@ -84,12 +84,15 @@ function isKnownMessageHost(clientInfo) {
   return /antigravity|claude/i.test(name);
 }
 
-function formatGuidance({ uiSupported, clientInfo, brokerUrl, opened }) {
+function formatGuidance({ uiSupported, clientInfo, brokerUrl, opened, autoOpen }) {
   if (uiSupported) {
     if (isKnownMessageHost(clientInfo)) {
       return 'Interactive viewer opened in MCP App pane. Do not repeat raw HTML in chat, and do not call blocking ask_user_question tools when interactive controls or feedback boxes are rendered in the page.';
     }
-    return `Interactive inline view opened${brokerUrl ? ` (${brokerUrl})` : ''}. Do not repeat raw HTML in chat, and do not call blocking ask_user_question tools when interactive controls are rendered. If the host does not show Send buttons, the page will open in the browser${brokerUrl ? ` (${brokerUrl})` : ''} and you can call am_wait_reply to wait for feedback.`;
+    const browserNote = autoOpen === false
+      ? `review it in the browser${brokerUrl ? ` (${brokerUrl})` : ''}`
+      : `the page will open in the browser${brokerUrl ? ` (${brokerUrl})` : ''}`;
+    return `Interactive inline view opened${brokerUrl ? ` (${brokerUrl})` : ''}. Do not repeat raw HTML in chat, and do not call blocking ask_user_question tools when interactive controls are rendered. If the host does not show Send buttons, ${browserNote} and you can call am_wait_reply to wait for feedback.`;
   }
   if (brokerUrl && opened) {
     return `Opened in browser at ${brokerUrl}. Call am_wait_reply to wait for reader feedback, or am_get_feedback later.`;
@@ -114,6 +117,7 @@ function buildPageToolResult({
   sessionId,
   renderId,
   opened,
+  autoOpen,
   warnings = [],
 }) {
   const fileName = basename(filePath);
@@ -128,6 +132,7 @@ function buildPageToolResult({
     sessionId,
     renderId,
     opened,
+    autoOpen,
     ...(needsFetch ? { needsFetch: true } : { html }),
   };
   const lines = [`${verb} "${title}" (${filePath})`];
@@ -137,7 +142,7 @@ function buildPageToolResult({
     const warnLines = formatWarningLines(result).filter((l) => l.trim() !== 'STE ✓ 0 warnings');
     lines.push(...warnLines);
   }
-  lines.push(formatGuidance({ uiSupported, clientInfo, brokerUrl, opened }));
+  lines.push(formatGuidance({ uiSupported, clientInfo, brokerUrl, opened, autoOpen }));
   return {
     content: [{ type: 'text', text: lines.join('\n') }],
     structuredContent,
@@ -167,6 +172,7 @@ export function createMcpServer({
   let lastBrokerUrl = null;
   const brokerUrlByPage = new Map();
   const openedRenderIds = new Set();
+  const suppressedAutoOpenRenderIds = new Set();
 
   const recordBrokerUrl = (pageId, url) => {
     if (!url) return;
@@ -239,7 +245,7 @@ export function createMcpServer({
     }),
   );
 
-  const uiSupported = () => Boolean(getUiCapability(server.server.getClientCapabilities()));
+  const uiSupported = () => Boolean(getUiCapability(server.server.getClientCapabilities())?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
   const currentClientInfo = () => server.server.getClientVersion();
 
   const registerAndMaybeOpen = async ({ pageId, filePath, args, config, result, isUiSupported, notes }) => {
@@ -258,16 +264,16 @@ export function createMcpServer({
       notes.push(`! Feedback broker unavailable (${msg}); review the rendered file directly.`);
     }
 
+    const retryWarned = result ? hasRetryWarnings(result) : false;
+    const autoOpen = args.open === true || (args.open !== false && shouldOpen({}, activeEnv, config.values) && !retryWarned);
     let opened = false;
-    if (!isUiSupported && brokerUrl) {
-      const retryWarned = result ? hasRetryWarnings(result) : false;
-      const autoOpen = args.open === true || (args.open !== false && shouldOpen({}, activeEnv, config.values) && !retryWarned);
-      if (autoOpen) {
-        opened = openUrl(brokerUrl) !== false;
-        if (opened) rememberBounded(openedRenderIds, renderId);
-      }
+    if (!isUiSupported && brokerUrl && autoOpen) {
+      opened = openUrl(brokerUrl) !== false;
+      if (opened) rememberBounded(openedRenderIds, renderId);
+    } else if (isUiSupported && !autoOpen) {
+      rememberBounded(suppressedAutoOpenRenderIds, renderId);
     }
-    return { brokerUrl, sessionId, renderId, opened };
+    return { brokerUrl, sessionId, renderId, opened, autoOpen };
   };
 
   const renderSchema = z.object({
@@ -780,7 +786,7 @@ export function createMcpServer({
       if (!brokerUrl) return errorResult('Feedback broker did not return a page URL.');
       let opened = false;
       if (renderId !== undefined && renderId !== '') {
-        if (!rememberBounded(openedRenderIds, renderId)) {
+        if (!suppressedAutoOpenRenderIds.has(renderId) && !rememberBounded(openedRenderIds, renderId)) {
           opened = openUrl(brokerUrl) !== false;
         }
       } else {

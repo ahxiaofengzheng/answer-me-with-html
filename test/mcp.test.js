@@ -134,15 +134,16 @@ function postJson(url, body, headers = {}) {
 async function connectPair({
   home,
   uiCap = true,
+  capabilities: customCapabilities,
   clientName = 'test-client',
   env,
   openUrl = () => true,
   brokerClient,
   useRealBroker = false,
 } = {}) {
-  const capabilities = uiCap
+  const capabilities = customCapabilities ?? (uiCap
     ? { extensions: { [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } } }
-    : {};
+    : {});
   const activeEnv = env ?? makeIsolatedEnv(home);
   const chosenBroker = useRealBroker ? undefined : (brokerClient ?? makeStubBroker());
   const created = createMcpServer({
@@ -694,6 +695,101 @@ test('am_app_open_browser: validates pageId, deduplicates renderId up to 200 ent
     assert.equal(openedUrls.length, 203);
   } finally {
     await pair.close();
+    cleanupHome(home);
+  }
+});
+
+test('hybrid ui:// auto-open suppression and uiSupported mimeTypes check', async () => {
+  const home = makeHome();
+  const openedUrls = [];
+  const baseEnv = makeIsolatedEnv(home, { CI: '', AM_NO_OPEN: '' });
+  const pair = await connectPair({
+    home,
+    uiCap: true,
+    clientName: 'codex-gui',
+    env: baseEnv,
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    // open: false on ui:// host suppresses viewer-triggered auto-open, while manual open still works.
+    const explicitOff = await pair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT, open: false } });
+    assert.equal(explicitOff.structuredContent.autoOpen, false);
+    assert.equal(explicitOff.structuredContent.opened, false);
+    const autoOff = await pair.client.callTool({
+      name: 'am_app_open_browser',
+      arguments: { pageId: explicitOff.structuredContent.pageId, renderId: explicitOff.structuredContent.renderId },
+    });
+    assert.deepEqual(autoOff.structuredContent, { opened: false, brokerUrl: explicitOff.structuredContent.brokerUrl });
+    assert.equal(openedUrls.length, 0);
+    assert.match(explicitOff.content[0].text, /review it in the browser/i);
+
+    const manual = await pair.client.callTool({
+      name: 'am_app_open_browser',
+      arguments: { pageId: explicitOff.structuredContent.pageId },
+    });
+    assert.deepEqual(manual.structuredContent, { opened: true, brokerUrl: explicitOff.structuredContent.brokerUrl });
+    assert.equal(openedUrls.length, 1);
+
+    // hasRetryWarnings on ui:// host suppresses viewer-triggered auto-open.
+    const warnDraft = `---\ntitle: Warn Draft\nstyle: 80\n---\n\n## Intro\n\nThis very long sentence intentionally utilizes a large number of words and probably triggers a controlled writing style warning because it goes well beyond the standard twenty five word threshold limit.\n`;
+    const warned = await pair.client.callTool({ name: 'am_render', arguments: { draft: warnDraft } });
+    assert.equal(warned.structuredContent.autoOpen, false);
+    const autoWarned = await pair.client.callTool({
+      name: 'am_app_open_browser',
+      arguments: { pageId: warned.structuredContent.pageId, renderId: warned.structuredContent.renderId },
+    });
+    assert.deepEqual(autoWarned.structuredContent, { opened: false, brokerUrl: warned.structuredContent.brokerUrl });
+    assert.equal(openedUrls.length, 1);
+
+    // open: true overrides retry warning and permits one auto-open.
+    const forced = await pair.client.callTool({ name: 'am_render', arguments: { draft: warnDraft, open: true } });
+    assert.equal(forced.structuredContent.autoOpen, true);
+    const autoForced = await pair.client.callTool({
+      name: 'am_app_open_browser',
+      arguments: { pageId: forced.structuredContent.pageId, renderId: forced.structuredContent.renderId },
+    });
+    assert.deepEqual(autoForced.structuredContent, { opened: true, brokerUrl: forced.structuredContent.brokerUrl });
+    assert.equal(openedUrls.length, 2);
+  } finally {
+    await pair.close();
+  }
+
+  // AM_NO_OPEN=1 on ui:// host suppresses viewer-triggered auto-open.
+  const noOpenPair = await connectPair({
+    home,
+    uiCap: true,
+    clientName: 'codex-gui',
+    env: makeIsolatedEnv(home, { CI: '', AM_NO_OPEN: '1' }),
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const res = await noOpenPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(res.structuredContent.autoOpen, false);
+    const auto = await noOpenPair.client.callTool({
+      name: 'am_app_open_browser',
+      arguments: { pageId: res.structuredContent.pageId, renderId: res.structuredContent.renderId },
+    });
+    assert.deepEqual(auto.structuredContent, { opened: false, brokerUrl: res.structuredContent.brokerUrl });
+    assert.equal(openedUrls.length, 2);
+  } finally {
+    await noOpenPair.close();
+  }
+
+  // ui extension advertised with empty mimeTypes must be treated as non-UI (uiSupported === false).
+  const emptyMimePair = await connectPair({
+    home,
+    capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [] } } },
+    env: baseEnv,
+    openUrl: (url) => { openedUrls.push(url); return true; },
+  });
+  try {
+    const res = await emptyMimePair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    assert.equal(res.structuredContent.autoOpen, true);
+    assert.equal(res.structuredContent.opened, true);
+    assert.equal(openedUrls.length, 3);
+    assert.match(res.content[0].text, /Opened in browser at /);
+  } finally {
+    await emptyMimePair.close();
     cleanupHome(home);
   }
 });
