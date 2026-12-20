@@ -2,11 +2,12 @@
 // The real npx skills / claude plugin validate install checks run in the CI install job (scripts/smoke-install.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, mkdtempSync, mkdirSync, symlinkSync, realpathSync, cpSync, rmSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdtempSync, mkdirSync, symlinkSync, realpathSync, cpSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { parseDocument } from 'yaml';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -186,8 +187,8 @@ test('install: installAntigravity assembles a standalone plugin directory that s
     const transport = new StdioClientTransport({
       command: srv.command,
       args,
-      env: { ...process.env, AM_HOME: home },
-      cwd: tmp,
+      env: { ...process.env, AM_HOME: home, AM_BROKER_IDLE_MS: '100' },
+      cwd: ROOT,
     });
     const client = new Client({ name: 'agy-install-test', version: '1.0.0' }, {});
     try {
@@ -196,7 +197,308 @@ test('install: installAntigravity assembles a standalone plugin directory that s
       assert.ok(tools.some((t) => t.name === 'am_render'));
     } finally {
       await client.close();
+      const brokerFile = join(home, 'broker.json');
+      if (existsSync(brokerFile)) {
+        try {
+          const { pid } = JSON.parse(readFileSync(brokerFile, 'utf8'));
+          const deadline = Date.now() + 1500;
+          while (Date.now() < deadline && existsSync(brokerFile)) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          if (pid && existsSync(brokerFile)) {
+            try { process.kill(pid); } catch { /* Already exited. */ }
+          }
+        } catch { /* Ignore cleanup parse race. */ }
+      }
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('install: skills/.mcp.json points Claude Code and Grok Build to am-mcp.mjs inside the plugin root', () => {
+  const plugin = json('skills/.claude-plugin/plugin.json');
+  assert.equal(plugin.skills, './');
+
+  const mcp = json('skills/.mcp.json');
+  const entry = mcp.mcpServers?.['answer-me-with-html'];
+  assert.equal(entry?.command, 'node');
+  assert.deepEqual(entry?.args, ['${CLAUDE_PLUGIN_ROOT}/answer-me-with-html/scripts/am-mcp.mjs']);
+
+  for (const arg of entry.args) {
+    const match = arg.match(/^\$\{CLAUDE_PLUGIN_ROOT\}\/(.+)$/);
+    assert.ok(match, `expected \${CLAUDE_PLUGIN_ROOT} prefix in ${arg}`);
+    const rel = match[1];
+    assert.ok(!rel.split('/').includes('..'), `${rel} leaves the plugin root`);
+    assert.ok(existsSync(join(ROOT, 'skills', plugin.skills, rel)), `missing skills/${rel}`);
+  }
+});
+
+test('install: cordis.patch.yml preserves skill provider and adds dsh-mcp-client with valid !!js args', () => {
+  const raw = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8');
+  const jsTag = { tag: 'tag:yaml.org,2002:js', resolve: (str) => ({ __jsExpr: str }) };
+  const doc = parseDocument(raw, { customTags: [jsTag] });
+  assert.deepEqual(doc.errors, [], `YAML parse errors: ${doc.errors.map((e) => e.message).join('; ')}`);
+  assert.deepEqual(doc.warnings, [], `YAML parse warnings: ${doc.warnings.map((w) => w.message).join('; ')}`);
+
+  const rows = doc.toJSON();
+  assert.ok(Array.isArray(rows) && rows.length === 1 && Array.isArray(rows[0].insert));
+  const items = rows[0].insert;
+  assert.equal(items.length, 2);
+
+  const skillItem = items.find((i) => i.id === 'answer-me-with-html-skill');
+  assert.ok(skillItem, 'missing answer-me-with-html-skill');
+  assert.equal(skillItem.name, '@deepseek-ai/dsh-skill-filesystem');
+  assert.equal(skillItem.config.providerName, 'answer-me-with-html');
+  assert.equal(skillItem.config.includeDefaultRoots, false);
+  assert.equal(typeof skillItem.config.bundledSkillDir?.__jsExpr, 'string');
+
+  const mcpItem = items.find((i) => i.id === 'answer-me-with-html-mcp');
+  assert.ok(mcpItem, 'missing answer-me-with-html-mcp');
+  assert.equal(mcpItem.name, '@deepseek-ai/dsh-mcp-client');
+  assert.equal(mcpItem.config.serverName, 'answer-me-with-html');
+  assert.equal(mcpItem.config.transport, 'stdio');
+  assert.equal(mcpItem.config.command, 'node');
+  assert.equal(mcpItem.config.toolCallTimeoutMs, 1800000);
+  assert.equal(typeof mcpItem.config.args?.__jsExpr, 'string');
+
+  const profile = mkdtempSync(join(tmpdir(), 'am-dsh-mcp-'));
+  try {
+    const pkgDir = join(profile, 'node_modules', json('package.json').name);
+    mkdirSync(join(pkgDir, 'skills', 'answer-me-with-html', 'scripts'), { recursive: true });
+    cpSync(join(ROOT, 'package.json'), join(pkgDir, 'package.json'));
+    cpSync(join(ROOT, 'skills', 'answer-me-with-html', 'scripts', 'am-mcp.mjs'), join(pkgDir, 'skills', 'answer-me-with-html', 'scripts', 'am-mcp.mjs'));
+
+    const baseUrl = pathToFileURL(join(profile, 'index.js')).href;
+    const skillDir = new Function('baseUrl', `return ${skillItem.config.bundledSkillDir.__jsExpr}`)(baseUrl);
+    assert.equal(realpathSync(skillDir), realpathSync(join(pkgDir, 'skills')));
+
+    const args = new Function('baseUrl', `return ${mcpItem.config.args.__jsExpr}`)(baseUrl);
+    assert.ok(Array.isArray(args) && args.length === 1);
+    assert.equal(realpathSync(args[0]), realpathSync(join(pkgDir, 'skills', 'answer-me-with-html', 'scripts', 'am-mcp.mjs')));
+    assert.ok(existsSync(join(ROOT, 'skills', 'answer-me-with-html', 'scripts', 'am-mcp.mjs')));
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+test('install: upsertTomlMcpServer preserves unrelated tables, multiline arrays, and comments, escapes Windows paths, and is idempotent', async () => {
+  const { upsertTomlMcpServer } = await import('../src/harness-install.js');
+  const winPath = 'C:\\Users\\Alice "A"\\skills\\am-mcp.mjs';
+  const entry = {
+    command: 'C:\\Program Files\\nodejs\\node.exe',
+    args: [winPath],
+    tool_timeout_sec: 1800,
+    enabled: true,
+  };
+
+  const fromEmpty = upsertTomlMcpServer('', 'answer-me-with-html', entry);
+  assert.match(fromEmpty, /^\[mcp_servers\.answer-me-with-html\]/m);
+  assert.ok(fromEmpty.includes('command = "C:\\\\Program Files\\\\nodejs\\\\node.exe"'));
+  assert.ok(fromEmpty.includes('args = ["C:\\\\Users\\\\Alice \\"A\\"\\\\skills\\\\am-mcp.mjs"]'));
+  assert.ok(fromEmpty.includes('tool_timeout_sec = 1800'));
+  assert.ok(fromEmpty.includes('enabled = true'));
+  assert.equal(upsertTomlMcpServer(fromEmpty, 'answer-me-with-html', entry), fromEmpty);
+
+  const existing = [
+    '# Top-level comment',
+    'model = "gpt-5"',
+    '',
+    '[mcp_servers.answer-me-with-html]',
+    'command = "old-node"',
+    'args = [',
+    '  "old-script.mjs",',
+    '  ["nested", "value"],',
+    ']',
+    'tool_timeout_sec = 60',
+    '',
+    '# Keep this comment for other',
+    '[mcp_servers.other]',
+    'command = "other-cmd"',
+    'args = [',
+    '  "--flag",',
+    ']',
+    '',
+  ].join('\n');
+
+  const updated = upsertTomlMcpServer(existing, 'answer-me-with-html', entry);
+  assert.ok(updated.includes('# Top-level comment'));
+  assert.ok(updated.includes('model = "gpt-5"'));
+  assert.ok(!updated.includes('old-node'));
+  assert.ok(!updated.includes('old-script.mjs'));
+  assert.ok(!updated.includes('["nested", "value"]'));
+  assert.ok(!updated.includes('tool_timeout_sec = 60'));
+  assert.ok(updated.includes('# Keep this comment for other\n[mcp_servers.other]'));
+  assert.ok(updated.includes('command = "other-cmd"'));
+  assert.ok(updated.includes('  "--flag",'));
+  assert.equal(upsertTomlMcpServer(updated, 'answer-me-with-html', entry), updated);
+});
+
+test('install: installHarness handles codex, grok, claude, antigravity, dsh, and print', async () => {
+  const { installHarness } = await import('../src/harness-install.js');
+  const tmp = mkdtempSync(join(tmpdir(), 'am-harness-'));
+  try {
+    const home = join(tmp, 'home');
+    const codexHome = join(tmp, 'custom-codex');
+    const grokHome = join(tmp, 'custom-grok');
+    const claudeDir = join(tmp, 'custom-claude');
+    const scriptPath = 'C:\\test\\am-mcp.mjs';
+    const execPath = 'node';
+
+    // codex dryRun then real write + idempotency
+    const codexDry = await installHarness('codex', { home, env: { CODEX_HOME: codexHome }, scriptPath, execPath, dryRun: true });
+    assert.equal(codexDry.action, 'dry-run');
+    assert.equal(existsSync(join(codexHome, 'config.toml')), false);
+    assert.match(codexDry.content, /tool_timeout_sec = 1800/);
+
+    const codexRes = await installHarness('codex', { home, env: { CODEX_HOME: codexHome }, scriptPath, execPath });
+    assert.equal(codexRes.action, 'updated');
+    const codexToml = readFileSync(join(codexHome, 'config.toml'), 'utf8');
+    assert.ok(codexToml.includes('[mcp_servers.answer-me-with-html]'));
+    assert.ok(codexToml.includes('args = ["C:\\\\test\\\\am-mcp.mjs"]'));
+    assert.ok(codexToml.includes('tool_timeout_sec = 1800'));
+
+    await installHarness('codex', { home, env: { CODEX_HOME: codexHome }, scriptPath, execPath });
+    assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), codexToml);
+
+    // grok
+    const grokRes = await installHarness('grok', { home, env: { GROK_HOME: grokHome }, scriptPath, execPath });
+    assert.equal(grokRes.action, 'updated');
+    const grokToml = readFileSync(join(grokHome, 'config.toml'), 'utf8');
+    assert.ok(grokToml.includes('tool_timeout_sec = 6000'));
+
+    // claude with active plugin in settings.json -> do not mutate ~/.claude.json
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({ enabledPlugins: { 'answer-me-with-html@answer-me-with-html': true } }));
+    const claudeActive = await installHarness('claude', { home, env: { CLAUDE_CONFIG_DIR: claudeDir }, scriptPath, execPath });
+    assert.equal(claudeActive.action, 'plugin-active');
+    assert.match(claudeActive.message, /skills\/\.mcp\.json/);
+    assert.equal(existsSync(join(home, '.claude.json')), false);
+
+    // claude with installed_plugins.json and no disabled setting -> also plugin-active
+    rmSync(join(claudeDir, 'settings.json'));
+    mkdirSync(join(claudeDir, 'plugins'), { recursive: true });
+    writeFileSync(join(claudeDir, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'answer-me-with-html@answer-me-with-html': [{ version: VERSION }] } }));
+    const claudeInstalled = await installHarness('claude', { home, env: { CLAUDE_CONFIG_DIR: claudeDir }, scriptPath, execPath });
+    assert.equal(claudeInstalled.action, 'plugin-active');
+    assert.equal(existsSync(join(home, '.claude.json')), false);
+
+    // claude explicitly disabled -> standalone upsert preserving unrelated keys
+    writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({ enabledPlugins: { 'answer-me-with-html@answer-me-with-html': false } }));
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'x', args: [] } } }, null, 2));
+    const claudeStandalone = await installHarness('claude', { home, env: { CLAUDE_CONFIG_DIR: claudeDir }, scriptPath, execPath });
+    assert.equal(claudeStandalone.action, 'updated');
+    const claudeCfg = JSON.parse(readFileSync(join(home, '.claude.json'), 'utf8'));
+    assert.equal(claudeCfg.theme, 'dark');
+    assert.deepEqual(claudeCfg.mcpServers.other, { command: 'x', args: [] });
+    assert.deepEqual(claudeCfg.mcpServers['answer-me-with-html'], { command: execPath, args: [scriptPath] });
+
+    // antigravity repo checkout (dryRun + real install)
+    const agyDry = await installHarness('antigravity', { home, env: {}, rootDir: ROOT, scriptPath, execPath, dryRun: true });
+    assert.equal(agyDry.action, 'dry-run');
+    assert.equal(existsSync(join(home, '.gemini', 'config', 'plugins', 'answer-me-with-html')), false);
+
+    const agyRepo = await installHarness('antigravity', { home, env: {}, rootDir: ROOT, scriptPath, execPath });
+    assert.equal(agyRepo.action, 'installed');
+    assert.ok(existsSync(join(home, '.gemini', 'config', 'plugins', 'answer-me-with-html', 'mcp_config.json')));
+
+    // antigravity standalone (no plugins/antigravity/)
+    const standaloneRoot = join(tmp, 'standalone-root');
+    mkdirSync(standaloneRoot, { recursive: true });
+    const agyStandalone = await installHarness('antigravity', { home, env: {}, rootDir: standaloneRoot, scriptPath, execPath });
+    assert.equal(agyStandalone.action, 'updated');
+    const agyCfg = JSON.parse(readFileSync(join(home, '.gemini', 'antigravity', 'mcp_config.json'), 'utf8'));
+    assert.deepEqual(agyCfg.mcpServers['answer-me-with-html'], { command: execPath, args: [scriptPath] });
+
+    // dsh guidance
+    const dshRes = await installHarness('dsh', { home, env: {}, scriptPath, execPath });
+    assert.equal(dshRes.action, 'print');
+    assert.match(dshRes.content, /dsh plugin --profile/);
+    assert.match(dshRes.content, /cordis\.patch\.yml/);
+    assert.match(dshRes.content, /1800000/);
+    assert.match(dshRes.content, /@sugarforever\/dsh-mcp-apps/);
+    assert.match(dshRes.content, /@openma\/dsh-mcp-apps/);
+
+    // print snippets
+    const printRes = await installHarness('print', { home, env: {}, scriptPath, execPath });
+    assert.equal(printRes.action, 'print');
+    assert.match(printRes.content, /tool_timeout_sec = 1800/);
+    assert.match(printRes.content, /tool_timeout_sec = 6000/);
+    assert.match(printRes.content, /mcpServers/);
+    assert.match(printRes.content, /dsh plugin --profile/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('install: runInstallCli supports --help, --dry-run, and rejects missing or unknown targets', async () => {
+  const { runInstallCli } = await import('../src/harness-install.js');
+  const makeIo = () => {
+    const out = [];
+    const err = [];
+    let exitCode = 0;
+    return {
+      out,
+      err,
+      get exitCode() { return exitCode; },
+      io: {
+        stdout: { write: (s) => out.push(s) },
+        stderr: { write: (s) => err.push(s) },
+        env: {},
+        setExitCode: (code) => { exitCode = code; },
+      },
+    };
+  };
+
+  const help = makeIo();
+  await runInstallCli(['--help'], help.io);
+  assert.equal(help.exitCode, 0);
+  assert.match(help.out.join(''), /codex\|grok\|claude\|antigravity\|dsh\|print/);
+
+  const missing = makeIo();
+  await runInstallCli([], missing.io);
+  assert.equal(missing.exitCode, 1);
+  assert.match(missing.err.join(''), /target/i);
+
+  const unknown = makeIo();
+  await runInstallCli(['nope'], unknown.io);
+  assert.equal(unknown.exitCode, 1);
+  assert.match(unknown.err.join(''), /unknown/i);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'am-cli-install-'));
+  try {
+    const dry = makeIo();
+    dry.io.env = { CODEX_HOME: join(tmp, 'codex') };
+    await runInstallCli(['codex', '--dry-run'], dry.io);
+    assert.equal(dry.exitCode, 0);
+    assert.match(dry.out.join(''), /\[mcp_servers\.answer-me-with-html\]/);
+    assert.equal(existsSync(join(tmp, 'codex', 'config.toml')), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('install: standalone am-mcp.mjs runs install codex with zero node_modules and package.json exposes install:harness', () => {
+  assert.equal(json('package.json').scripts['install:harness'], 'node scripts/install-harness.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'am-standalone-install-'));
+  try {
+    const skillDir = join(tmp, 'skill');
+    const codexHome = join(tmp, 'codex-home');
+    cpSync(join(ROOT, 'skills/answer-me-with-html'), skillDir, { recursive: true });
+    const mcpScript = join(skillDir, 'scripts', 'am-mcp.mjs');
+    const out = execFileSync(process.execPath, [mcpScript, 'install', 'codex'], {
+      env: { ...process.env, HOME: tmp, CODEX_HOME: codexHome },
+      encoding: 'utf8',
+    });
+    assert.match(out, /config\.toml/);
+    const toml = readFileSync(join(codexHome, 'config.toml'), 'utf8');
+    const escapedPath = mcpScript.replace(/\\/g, '\\\\');
+    assert.ok(toml.includes(escapedPath), `expected ${escapedPath} in:\n${toml}`);
+    assert.ok(toml.includes('tool_timeout_sec = 1800'));
+
+    const helpOut = execFileSync(process.execPath, [join(ROOT, 'scripts/install-harness.mjs'), '--help'], { encoding: 'utf8' });
+    assert.match(helpOut, /codex\|grok\|claude\|antigravity\|dsh\|print/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

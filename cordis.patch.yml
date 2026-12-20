@@ -2,14 +2,16 @@
 #
 # package.json points `dsh.bundle.patch` here, so
 # `dsh plugin --profile <profile> add github:QingYunA/answer-me-with-html`
-# registers the skill. The single `insert` row mounts a dedicated
+# registers the skill and the MCP client. The `insert` rows mount a dedicated
 # @deepseek-ai/dsh-skill-filesystem provider whose only root is this package's
-# bundled `skills/` directory.
+# bundled `skills/` directory, plus @deepseek-ai/dsh-mcp-client pointing at
+# skills/answer-me-with-html/scripts/am-mcp.mjs.
 #
-# `bundledSkillDir` is resolved from the installed npm identity, anchored at the
-# DSH profile (the loader's `baseUrl`), and never built by joining a relative
-# path onto `baseUrl`, which would resolve against whatever cwd DSH started in.
-# test/install.test.js evaluates this exact expression.
+# Paths are resolved from the installed npm identity, anchored at the DSH
+# profile (the loader's `baseUrl`), and never built by joining a relative path
+# onto `baseUrl`, which would resolve against whatever cwd DSH started in.
+# `args` is double-quoted so YAML parses `!!js` as a scalar expression instead
+# of a flow sequence. test/install.test.js parses and evaluates both expressions.
 - insert:
     - id: answer-me-with-html-skill
       name: '@deepseek-ai/dsh-skill-filesystem'
@@ -17,3 +19,11 @@
         providerName: answer-me-with-html
         includeDefaultRoots: false
         bundledSkillDir: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('answer-me-with-html/package.json')), 'skills')
+    - id: answer-me-with-html-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: answer-me-with-html
+        transport: stdio
+        command: node
+        toolCallTimeoutMs: 1800000
+        args: !!js "[process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('answer-me-with-html/package.json')), 'skills', 'answer-me-with-html', 'scripts', 'am-mcp.mjs')]"

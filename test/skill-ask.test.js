@@ -33,3 +33,32 @@ test('always-on ordering bullet names the same condition', () => {
   assert.ok(bullet, 'the always-on ordering bullet is gone');
   assert.match(bullet, /when your host can ask questions/);
 });
+
+test('MCP mode: am_render section covers inline ui/message and browser am_wait_reply flows without duplicate ask prompts', () => {
+  const start = SKILL.indexOf('### When the `am_render` MCP tool is available');
+  assert.ok(start >= 0, 'missing MCP tool section');
+  const end = SKILL.indexOf('\n## 2. Workflow', start);
+  const section = SKILL.slice(start, end >= 0 ? end : undefined);
+
+  assert.match(section, /ui\/message/);
+  assert.match(section, /Codex/);
+  assert.match(section, /Grok Build/);
+  assert.match(section, /dsh/);
+  assert.match(section, /brokerUrl/);
+  assert.match(section, /am_wait_reply/);
+  assert.match(section, /received/);
+  assert.match(section, /done/);
+  assert.match(section, /timeout/);
+  assert.match(section, /am_get_feedback/);
+  assert.match(section, /open:\s*false/);
+  assert.match(section, /AskUserQuestion/);
+  assert.match(section, /ask_user_question/);
+  assert.match(section, /non-MCP CLI mode/i);
+});
+
+test('CLI AskUserQuestion fallback is explicitly scoped to non-MCP CLI mode', () => {
+  const askRule = line('- Use `ask` only');
+  assert.match(askRule, /non-MCP CLI mode/i);
+  const step5 = line('5. Reply in the terminal');
+  assert.match(step5, /non-MCP CLI mode/i);
+});

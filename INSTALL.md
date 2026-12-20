@@ -60,7 +60,7 @@ Decide without asking:
 
 ### Claude Code
 
-The plugin carries the skill and also the `/answer-me-with-html:config` and `/answer-me-with-html:clean` commands.
+The plugin carries the skill, the `/answer-me-with-html:config` and `/answer-me-with-html:clean` commands, and `skills/.mcp.json`, which automatically registers the bundled `am-mcp.mjs` MCP server via `${CLAUDE_PLUGIN_ROOT}/answer-me-with-html/scripts/am-mcp.mjs`.
 
 ```bash
 claude plugin marketplace add QingYunA/answer-me-with-html
@@ -68,6 +68,14 @@ claude plugin install answer-me-with-html@answer-me-with-html
 ```
 
 The plugin loads in the next session, or after I run `/reload-plugins`. Say so in the report.
+
+If you installed the standalone skill instead of the plugin, you can register the MCP server in `~/.claude.json` with:
+
+```bash
+node <skill dir>/scripts/am-mcp.mjs install claude
+```
+
+When the Claude Code plugin is already installed and enabled, `install claude` leaves `~/.claude.json` untouched so the MCP server is not registered twice.
 
 ### Any other agent (Codex, Cursor, OpenCode and more)
 
@@ -91,11 +99,36 @@ If you are running in DeepSeek Harness, install it as a DSH plugin. Use the prof
 dsh plugin --profile <profile> add github:QingYunA/answer-me-with-html
 ```
 
-`dsh plugin add` needs `pnpm` on your `PATH`. The package declares a `dsh.bundle` patch (`cordis.patch.yml`), which mounts its `skills/` directory as a skill provider named `answer-me-with-html`. Nothing is copied into `~/.dsh/skills`. The skill is available in the next DSH session of that profile. If the output says "declares no dsh.bundle", the install did not register the skill: report it.
+`dsh plugin add` needs `pnpm` on your `PATH`. The package declares a `dsh.bundle` patch (`cordis.patch.yml`), which mounts both:
+
+- `answer-me-with-html-skill` (`@deepseek-ai/dsh-skill-filesystem`), serving the bundled `skills/` directory without copying into `~/.dsh/skills`.
+- `answer-me-with-html-mcp` (`@deepseek-ai/dsh-mcp-client`), launching `skills/answer-me-with-html/scripts/am-mcp.mjs` over `stdio` with `toolCallTimeoutMs: 1800000`.
+
+The skill and MCP server are available in the next DSH session of that profile. If the output says "declares no dsh.bundle", the install did not register the skill: report it.
+
+If `@sugarforever/dsh-mcp-apps` or `@openma/dsh-mcp-apps` is also installed, disable one MCP entry so `am_*` tools are not registered twice.
 
 A copy of the skill in `~/.agents/skills/answer-me-with-html` or `~/.dsh/skills/answer-me-with-html` takes precedence over the plugin, so DSH would keep using that copy. If one exists from an earlier install, ask the user before you move it away.
 
 DSH's default sandbox lets commands write only in the workspace and `/tmp`. When the skill saves a page to `~/.answer-me-with-html/pages`, DSH asks the user to approve the write.
+
+### Grok Build and OpenAI Codex (MCP setup)
+
+All harnesses share the same bundled `skills/answer-me-with-html/scripts/am-mcp.mjs` MCP server (which connects to a shared local feedback broker when a host lacks inline `ui/message`). Run the standalone installer directly from the installed skill directory (zero `node_modules` required), or run `npm run install:harness -- <target>` from a repository checkout:
+
+- **Grok Build**: reads `skills/.mcp.json` natively when loaded as a Claude-compatible plugin, or registers globally into `~/.grok/config.toml` (`tool_timeout_sec = 6000`):
+  ```bash
+  node <skill dir>/scripts/am-mcp.mjs install grok
+  ```
+- **OpenAI Codex**: writes the **resolved absolute path** to `am-mcp.mjs` directly into `~/.codex/config.toml` (`tool_timeout_sec = 1800`). Writing the resolved path avoids Codex's unexpanded `${PLUGIN_ROOT}` `.mcp.json` bug and raises Codex's default 60s tool timeout so `am_wait_reply` can stay open while reading:
+  ```bash
+  node <skill dir>/scripts/am-mcp.mjs install codex
+  ```
+- **Other targets & previews**:
+  ```bash
+  node <skill dir>/scripts/am-mcp.mjs install <codex|grok|claude|antigravity|dsh|print> [--dry-run]
+  ```
+  `dsh` prints the `dsh plugin --profile` instructions and `mcp-apps` conflict warning without editing files; `print` outputs ready-to-paste TOML/JSON snippets for all harnesses; `antigravity` installs the full plugin from a repository checkout or updates `~/.gemini/antigravity/mcp_config.json` from a standalone skill copy.
 
 ## Step 4: Check that it works
 
