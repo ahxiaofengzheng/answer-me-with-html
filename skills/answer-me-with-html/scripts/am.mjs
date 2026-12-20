@@ -33,7 +33,7 @@ import { parseArgs } from "node:util";
 import { readFileSync as readFileSync12, writeFileSync as writeFileSync9, mkdirSync as mkdirSync7, existsSync as existsSync9, rmSync as rmSync8, statSync as statSync8 } from "node:fs";
 
 // src/assets.js
-var VERSION = "0.6.4";
+var VERSION = "0.6.5";
 var BASE_CSS = `/* Answer me with HTML base \u2014 uses theme variables only, never hard-coded colors (theme tokens and decorations: themes/{name}.js). Exception: the var() fallbacks of diagrams (flow / sequence) equal the blueprint light tokens, guarded by a test. */
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
