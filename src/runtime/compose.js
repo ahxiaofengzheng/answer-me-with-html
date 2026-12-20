@@ -9,7 +9,7 @@ export { unexport };
 const unimport = (code) => code.replace(/^import \{[^}]*\} from '\.\/[\w-]+\.js';\r?\n/gm, '');
 
 export function composeRuntime(read) {
-  const scripts = `${read('page.js')}(() => {\n${unexport(read('comment-quote.js'))}\n${unimport(unexport(read('comment-editor.js')))}\n${unimport(unexport(read('reply-text.js')))}\n${unexport(read('reply-pending.js'))}\n${unexport(read('rtl-letter.js'))}\n${unimport(unexport(read('reply-view.js')))}\n${read('reply.js')}})();\n(() => {\n${unexport(read('remark-text.js'))}\n${read('remark.js')}})();\n(() => {\n${unexport(read('layout-plan.js'))}\n${read('layout-dom.js')}})();\n${read('outline.js')}\n${read('export-menu.js')}`;
+  const scripts = `${read('page.js')}(() => {\n${unexport(read('comment-quote.js'))}\n${unimport(unexport(read('comment-editor.js')))}\n${unimport(unexport(read('reply-text.js')))}\n${unexport(read('reply-pending.js'))}\n${unexport(read('reply-targets.js'))}\n${unexport(read('rtl-letter.js'))}\n${unimport(unexport(read('reply-view.js')))}\n${read('reply.js')}})();\n(() => {\n${unexport(read('remark-text.js'))}\n${read('remark.js')}})();\n(() => {\n${unexport(read('layout-plan.js'))}\n${read('layout-dom.js')}})();\n${read('outline.js')}\n${read('export-menu.js')}`;
   // math-text.js and state-sync.js are shared by the reply and remark scripts, so they sit around both.
   return `(() => {\n${unexport(read('math-text.js'))}\n${read('state-sync.js')}\n${scripts}})();\n`;
 }

@@ -204,6 +204,7 @@ code, pre, kbd { font-family: var(--font-mono); }
 .am-comment-actions[hidden] { display: none; }
 .am-comment-status { font-size: var(--am-fs-small); color: var(--ink-3); }
 .am-comment-status.is-sent { color: var(--ok); }
+.am-comment-status.is-error, .am-reply-bar-count.is-error { color: var(--err); }
 .am-btn--send-one { font-size: var(--am-fs-small); padding: 4px 10px; }
 .am-btn--send-one:disabled { opacity: .5; cursor: default; }
 .am-btn--reply { color: var(--paper); background: var(--ink); border-color: var(--ink); }
@@ -216,8 +217,23 @@ code, pre, kbd { font-family: var(--font-mono); }
 .am-reply-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 10px; }
 .am-reply-head span { color: var(--ink-2); font-size: var(--am-fs-text); }
 .am-reply textarea { font-family: var(--font-mono); font-size: var(--am-fs-code); }
-.am-reply-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.am-reply-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.am-reply-actions .am-target-wrap { margin-inline-end: auto; }
 .am-reply .am-btn:disabled { opacity: .5; cursor: default; }
+.am-target-wrap { display: inline-flex; align-items: center; gap: 6px; font: var(--am-fs-small)/1 var(--font-sans); color: var(--ink-2); min-width: 0; }
+.am-target-label { white-space: nowrap; }
+.am-target-select {
+  font: var(--am-fs-small)/1.2 var(--font-mono); color: var(--ink); background: var(--paper);
+  border: 1px solid var(--line-2); border-radius: var(--radius); padding: 5px 8px;
+  max-width: 240px; min-width: 0; cursor: pointer;
+}
+.am-target-select:hover { border-color: var(--ink-3); }
+.am-target-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.am-target-select.is-offline { color: var(--err); border-color: var(--err); }
+.am-target-select:disabled { opacity: .6; cursor: default; }
+.am-btn--done.is-done { color: var(--ok); border-color: var(--ok); opacity: .85; cursor: default; }
+.am-btn--done.is-error { color: var(--err); border-color: var(--err); }
+.am-btn--done:disabled { opacity: .6; cursor: default; }
 /* The sheet shows the reply drawn (src/runtime/reply-view.js), each line in its own direction; the Markdown that Copy copies sits under a fold. */
 .am-reply-view {
   max-height: min(60vh, 26em); overflow: auto; padding: 10px 12px; font: var(--am-fs-body)/1.6 var(--font-sans); color: var(--ink);
@@ -246,6 +262,10 @@ code, pre, kbd { font-family: var(--font-mono); }
 .am-reply-bar-count { color: var(--ink-2); }
 .am-reply-bar .am-btn { flex: none; white-space: nowrap; }
 body.am-has-reply-bar { padding-block-end: 72px; }
+@media (max-width: 640px) {
+  .am-reply-bar { flex-wrap: wrap; inset-inline: 12px; width: auto; justify-content: space-between; }
+  .am-target-select { max-width: min(200px, 60vw); }
+}
 @media (max-width: 480px) {
   .am-reply-bar { inset-inline: 12px; width: auto; justify-content: space-between; }
 }
@@ -695,7 +715,7 @@ body.am-has-reply-bar { padding-block-end: 72px; }
 .am-colophon a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 
 @media print {
-  .am-toolbar, .am-diagram-expand, .am-lightbox, .am-code-copy, .am-toc, .am-comment-btn, .am-comment, .am-reply, .am-reply-bar, .am-quote-pop, .am-quote-remove { display: none !important; }
+  .am-toolbar, .am-diagram-expand, .am-lightbox, .am-code-copy, .am-toc, .am-comment-btn, .am-comment, .am-reply, .am-reply-bar, .am-target-wrap, .am-target-select, .am-btn--done, .am-quote-pop, .am-quote-remove { display: none !important; }
   .am-btn--export, .am-export { display: none !important; }
   .am-bar-fit .am-head::before { display: none; }
   body { background: var(--paper); }

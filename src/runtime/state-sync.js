@@ -1,5 +1,5 @@
 // Shared state persistence helper for reply.js and remark.js: supports MCP App server tools (window.__amMcp),
-// `am serve` HTTP state (body[data-am-save]), and browser localStorage.
+// `am serve` / broker HTTP state (body[data-am-save], body[data-am-broker]), and browser localStorage.
 // Not a module: compose.js places it inside the runtime closure.
 function createStateSync({ storeKey, section }) {
   const mcp = window.__amMcp;
@@ -10,6 +10,16 @@ function createStateSync({ storeKey, section }) {
       return { save, restored: state ? JSON.parse(state) : null };
     } catch {
       return { save, restored: null };
+    }
+  })();
+  const broker = (() => {
+    const raw = document.body?.dataset?.amBroker;
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && typeof parsed.submit === 'string' && parsed.submit.trim() ? parsed : null;
+    } catch {
+      return null;
     }
   })();
   let saveTimer = null;
@@ -56,6 +66,7 @@ function createStateSync({ storeKey, section }) {
   return {
     mcp,
     serve,
+    broker,
     load() {
       if (mcp?.restored?.[section] !== undefined) return mcp.restored[section];
       if (serve?.restored?.[section] !== undefined) return serve.restored[section];

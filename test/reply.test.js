@@ -4,9 +4,23 @@ import { renderDoc, RenderError } from '../src/render.js';
 import { renderVideo } from '../src/video/render.js';
 import { replyText } from '../src/runtime/reply-text.js';
 import { normalizeSent, remarkSignature, computePending, markSentState } from '../src/runtime/reply-pending.js';
+import {
+  createMessageId,
+  parseTargetsEvent,
+  reconcileTargets,
+  formatTargetOptionLabel,
+  buildDeliverRequest,
+  createDeliveryError,
+  isOfflineError,
+} from '../src/runtime/reply-targets.js';
 import { lintDoc } from '../src/lint/ste.js';
 import { parseDoc } from '../src/parse.js';
 import { RUNTIME_JS } from '../src/assets.js';
+import { startBroker } from '../src/mcp-broker.js';
+import { connect } from 'node:net';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import en from '../src/languages/en.js';
 import { LANGUAGES } from '../src/languages/registry.js';
 
@@ -249,9 +263,12 @@ test('replyText: comments are quoted line by line; empty comments are left out',
   ].join('\n'));
 });
 
-test('reply: every language labels direct send actions, quote controls, and MCP hints', () => {
+test('reply: every language labels direct send actions, quote controls, MCP hints, and broker target controls', () => {
   for (const { id, ui: labels } of LANGUAGES) {
-    for (const key of ['send', 'sendAll', 'sending', 'sent', 'allSent', 'sendFailed', 'hintMcp', 'quote', 'removeQuote']) {
+    for (const key of [
+      'send', 'sendAll', 'sending', 'sent', 'allSent', 'sendFailed', 'hintMcp', 'quote', 'removeQuote',
+      'sendTo', 'targetOffline', 'noTargets', 'doneReading', 'doneSent', 'hintBroker',
+    ]) {
       assert.equal(typeof labels.reply[key], 'string', `${id} reply.${key}`);
       assert.ok(labels.reply[key].trim().length > 0, `${id} reply.${key} non-empty`);
     }
@@ -345,4 +362,304 @@ test('runtime: sibling guards ignore contenteditable comment editors and quote p
   const remarkPart = RUNTIME_JS.slice(RUNTIME_JS.indexOf('data-am="remark"'));
   assert.match(remarkPart, /\.am-comment\b/);
   assert.match(remarkPart, /\.am-quote-pop\b/);
+});
+
+test('reply-targets: reconcileTargets defaults to originSessionId and never silently switches off disconnected targets', () => {
+  const codex = { sessionId: 'codex-1', label: 'Codex · repo' };
+  const dsh = { sessionId: 'dsh-1', label: 'DSH · repo' };
+
+  const initial = reconcileTargets({
+    sessions: [dsh, codex],
+    originSessionId: 'codex-1',
+    originLabel: 'Codex · repo',
+  });
+  assert.equal(initial.selectedId, 'codex-1');
+  assert.equal(initial.selectedOnline, true);
+  assert.deepEqual(initial.options, [
+    { sessionId: 'dsh-1', label: 'DSH · repo', online: true, isOrigin: false },
+    { sessionId: 'codex-1', label: 'Codex · repo', online: true, isOrigin: true },
+  ]);
+
+  // Origin already offline at load: keep explicit offline option instead of switching to dsh-1.
+  const originOffline = reconcileTargets({
+    sessions: [dsh],
+    originSessionId: 'codex-1',
+    originLabel: 'Codex · repo',
+  });
+  assert.equal(originOffline.selectedId, 'codex-1');
+  assert.equal(originOffline.selectedOnline, false);
+  const offlineOriginOpt = originOffline.options.find((o) => o.sessionId === 'codex-1');
+  assert.ok(offlineOriginOpt);
+  assert.equal(offlineOriginOpt.online, false);
+  assert.equal(offlineOriginOpt.isOrigin, true);
+  assert.equal(formatTargetOptionLabel(offlineOriginOpt), 'Codex · repo (offline)');
+
+  // User switched to dsh-1, then dsh-1 disconnects while codex-1 stays online.
+  const userOffline = reconcileTargets({
+    sessions: [codex],
+    originSessionId: 'codex-1',
+    originLabel: 'Codex · repo',
+    selectedId: 'dsh-1',
+    knownLabels: initial.knownLabels,
+  });
+  assert.equal(userOffline.selectedId, 'dsh-1');
+  assert.equal(userOffline.selectedOnline, false);
+  const offlineUserOpt = userOffline.options.find((o) => o.sessionId === 'dsh-1');
+  assert.ok(offlineUserOpt);
+  assert.equal(offlineUserOpt.label, 'DSH · repo');
+  assert.equal(offlineUserOpt.online, false);
+  assert.equal(formatTargetOptionLabel(offlineUserOpt), 'DSH · repo (offline)');
+
+  // Deduplication and empty list with no origin.
+  const dedup = reconcileTargets({ sessions: [dsh, dsh], originSessionId: null, selectedId: null });
+  assert.equal(dedup.options.length, 1);
+  assert.equal(dedup.selectedId, 'dsh-1');
+  const empty = reconcileTargets({ sessions: [], originSessionId: null, selectedId: null });
+  assert.equal(empty.selectedId, '');
+  assert.equal(empty.selectedOnline, false);
+  assert.deepEqual(empty.options, []);
+});
+
+test('reply-targets: parseTargetsEvent, messageId, deliver payload, and offline error helpers', () => {
+  assert.deepEqual(
+    parseTargetsEvent(JSON.stringify({
+      originSessionId: 'codex-1',
+      sessions: [{ sessionId: 'codex-1', label: 'Codex · repo' }, { label: 'bad' }, null],
+    })),
+    {
+      originSessionId: 'codex-1',
+      sessions: [{ sessionId: 'codex-1', label: 'Codex · repo' }],
+    },
+  );
+  assert.equal(parseTargetsEvent('{not-json'), null);
+  assert.equal(parseTargetsEvent('[]'), null);
+
+  const id1 = createMessageId({ randomUUID: () => 'uuid-1' });
+  const id2 = createMessageId({});
+  assert.equal(id1, 'uuid-1');
+  assert.ok(typeof id2 === 'string' && id2.length > 4);
+  assert.notEqual(createMessageId({}), createMessageId({}));
+
+  assert.deepEqual(
+    buildDeliverRequest({
+      targetSessionId: 'codex-1',
+      messageId: 'm-1',
+      kind: 'panel',
+      markdown: '# Re: Page',
+      panelId: 'A',
+      pageId: 'pg-1',
+    }),
+    { targetSessionId: 'codex-1', messageId: 'm-1', kind: 'panel', markdown: '# Re: Page', panelId: 'A', pageId: 'pg-1' },
+  );
+  assert.deepEqual(
+    buildDeliverRequest({
+      targetSessionId: 'codex-1',
+      messageId: 'm-2',
+      kind: 'done',
+      markdown: 'ignored',
+      pageId: 'pg-1',
+    }),
+    { targetSessionId: 'codex-1', messageId: 'm-2', kind: 'done', pageId: 'pg-1' },
+  );
+
+  const offlineErr = createDeliveryError(409, { error: 'session_offline', sessions: [{ sessionId: 'codex-1' }] });
+  assert.equal(offlineErr.code, 'session_offline');
+  assert.equal(offlineErr.status, 409);
+  assert.equal(isOfflineError(offlineErr), true);
+  assert.deepEqual(offlineErr.sessions, [{ sessionId: 'codex-1' }]);
+
+  const timeoutErr = createDeliveryError(504, { error: 'ack_timeout', sessions: [] });
+  assert.equal(timeoutErr.code, 'ack_timeout');
+  assert.equal(isOfflineError(timeoutErr), false);
+
+  const rejectedErr = createDeliveryError(502, { error: 'delivery_rejected' });
+  assert.equal(rejectedErr.code, 'delivery_rejected');
+  assert.equal(isOfflineError(rejectedErr), false);
+});
+
+test('runtime: page script embeds broker target selector, Done button, EventSource, and CSS cleanly', () => {
+  assert.ok(RUNTIME_JS.includes('function reconcileTargets('));
+  assert.ok(!/^export /m.test(RUNTIME_JS));
+  assert.ok(!/^import \{/m.test(RUNTIME_JS));
+  assert.match(RUNTIME_JS, /amBroker/);
+  assert.match(RUNTIME_JS, /am-target-select/);
+  assert.match(RUNTIME_JS, /am-btn--done/);
+  assert.match(RUNTIME_JS, /EventSource/);
+  const { html } = renderDoc('## A\nText.\n');
+  const uiData = JSON.parse(html.match(/data-am="reply" data-ui="([^"]*)"/)[1].replace(/&quot;/g, '"'));
+  for (const key of ['sendTo', 'targetOffline', 'noTargets', 'doneReading', 'doneSent', 'hintBroker']) {
+    assert.equal(uiData[key], en.ui.reply[key], `data-ui.${key}`);
+  }
+  assert.match(html, /\.am-target-wrap\b/);
+  assert.match(html, /\.am-target-select\b/);
+  assert.match(html, /\.am-btn--done\b/);
+});
+
+test('broker integration: data-am-broker, /t/, /te/ SSE, exclusive /m/ delivery, 409 offline, and done', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'am-task5-broker-'));
+  const pagesDir = join(dir, 'pages');
+  mkdirSync(pagesDir, { recursive: true });
+  const htmlFile = join(pagesDir, 'demo.html');
+  writeFileSync(htmlFile, renderDoc(draft('```ask', ASK)).html, 'utf8');
+
+  const connectClient = async (ipcPath, sessionInfo) => {
+    const socket = connect(ipcPath);
+    const delivered = [];
+    const waiters = new Map();
+    let buffer = '';
+    const sendMsg = (obj) => socket.write(`${JSON.stringify(obj)}\n`);
+    socket.setEncoding('utf8');
+    await new Promise((res, rej) => {
+      socket.once('connect', res);
+      socket.once('error', rej);
+    });
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.type === 'deliver') {
+          delivered.push(msg);
+          sendMsg({ type: 'ack', id: msg.id, ok: true, status: msg.kind === 'done' ? 'done' : 'received' });
+        } else if (msg.id && waiters.has(msg.id)) {
+          waiters.get(msg.id)(msg);
+          waiters.delete(msg.id);
+        } else if (msg.type === 'registered' && waiters.has('__reg')) {
+          waiters.get('__reg')(msg);
+          waiters.delete('__reg');
+        }
+      }
+    });
+    const regDone = new Promise((res) => waiters.set('__reg', res));
+    sendMsg({ type: 'register', ...sessionInfo });
+    await regDone;
+    return {
+      socket,
+      delivered,
+      registerPage(page) {
+        const id = `req-${Math.random().toString(36).slice(2)}`;
+        const p = new Promise((res) => waiters.set(id, res));
+        sendMsg({ type: 'register_page', id, sessionId: sessionInfo.sessionId, ...page });
+        return p;
+      },
+      close() {
+        return new Promise((res) => {
+          if (socket.destroyed) return res();
+          socket.once('close', res);
+          socket.destroy();
+        });
+      },
+    };
+  };
+
+  const broker = await startBroker({ home: dir, idleMs: 60000 });
+  const baseUrl = `http://127.0.0.1:${broker.port}`;
+  let codex;
+  let dsh;
+  const sseAbort = new AbortController();
+  try {
+    codex = await connectClient(broker.ipcPath, {
+      sessionId: 'codex-1', clientName: 'codex', harness: 'codex', label: 'Codex · repo', cwd: dir, pid: 101, pagesDir,
+    });
+    dsh = await connectClient(broker.ipcPath, {
+      sessionId: 'dsh-1', clientName: 'dsh', harness: 'dsh', label: 'DSH · repo', cwd: dir, pid: 102, pagesDir,
+    });
+    const reg = await codex.registerPage({ pageId: 'demo', filePath: htmlFile, pagesDir });
+    const pageRes = await fetch(reg.url, { headers: { 'Sec-Fetch-Dest': 'document' } });
+    assert.equal(pageRes.status, 200);
+    const pageHtml = await pageRes.text();
+    const match = pageHtml.match(/data-am-broker="([^"]+)"/);
+    assert.ok(match, 'broker descriptor injected');
+    const descriptor = JSON.parse(match[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+    assert.equal(descriptor.originSessionId, 'codex-1');
+    assert.equal(descriptor.originLabel, 'Codex · repo');
+    assert.equal(descriptor.pageId, 'demo');
+
+    // GET /t/ returns both sessions.
+    const tRes = await fetch(`${baseUrl}${descriptor.targets}`, { headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty' } });
+    assert.equal(tRes.status, 200);
+    const tData = await tRes.json();
+    assert.equal(tData.originSessionId, 'codex-1');
+    assert.deepEqual(tData.sessions.map((s) => s.sessionId).sort(), ['codex-1', 'dsh-1']);
+
+    // Open /te/ SSE stream and collect `targets` events.
+    const sseEvents = [];
+    const sseRes = await fetch(`${baseUrl}${descriptor.targetEvents}`, {
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty' },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const dec = new TextDecoder();
+    let sseBuf = '';
+    const waitSse = async (predicate) => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        if (sseEvents.some(predicate)) return true;
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = sseBuf.indexOf('\n\n')) !== -1) {
+          const frame = sseBuf.slice(0, idx);
+          sseBuf = sseBuf.slice(idx + 2);
+          const dataLine = frame.split('\n').find((l) => l.startsWith('data: '));
+          if (dataLine) sseEvents.push(parseTargetsEvent(dataLine.slice(6)));
+        }
+      }
+      return sseEvents.some(predicate);
+    };
+    assert.ok(await waitSse((e) => e?.sessions.length === 2), 'initial SSE has 2 sessions');
+
+    // Deliver panel message strictly to codex.
+    const post = (payload) => fetch(`${baseUrl}${descriptor.submit}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Origin: 'null', 'Sec-Fetch-Dest': 'empty' },
+      body: JSON.stringify(payload),
+    });
+    const r1 = await post(buildDeliverRequest({
+      targetSessionId: 'codex-1', messageId: 'm-1', kind: 'panel', panelId: 'A', markdown: '# Re: Cache\n\n> hi\n', pageId: 'demo',
+    }));
+    assert.equal(r1.status, 200);
+    assert.equal(codex.delivered.length, 1);
+    assert.equal(dsh.delivered.length, 0);
+
+    // Deliver batch message strictly to dsh.
+    const r2 = await post(buildDeliverRequest({
+      targetSessionId: 'dsh-1', messageId: 'm-2', kind: 'batch', markdown: '# Re: Cache\n\n> for dsh\n', pageId: 'demo',
+    }));
+    assert.equal(r2.status, 200);
+    assert.equal(codex.delivered.length, 1);
+    assert.equal(dsh.delivered.length, 1);
+
+    // Disconnect dsh -> SSE drops dsh -> sending to dsh returns 409 session_offline without routing to codex.
+    await dsh.close();
+    assert.ok(await waitSse((e) => e?.sessions.length === 1 && e.sessions[0].sessionId === 'codex-1'), 'SSE dropped dsh');
+    const r3 = await post(buildDeliverRequest({
+      targetSessionId: 'dsh-1', messageId: 'm-3', kind: 'panel', panelId: 'A', markdown: '# Re: Cache\n\n> lost\n', pageId: 'demo',
+    }));
+    assert.equal(r3.status, 409);
+    const err3 = await r3.json();
+    assert.equal(err3.ok, false);
+    assert.equal(err3.error, 'session_offline');
+    assert.equal(err3.sessions.length, 1);
+    assert.equal(codex.delivered.length, 1);
+
+    // Done message wakes codex.
+    const r4 = await post(buildDeliverRequest({
+      targetSessionId: 'codex-1', messageId: 'm-4', kind: 'done', pageId: 'demo',
+    }));
+    assert.equal(r4.status, 200);
+    assert.equal(codex.delivered.length, 2);
+    assert.equal(codex.delivered[1].kind, 'done');
+  } finally {
+    sseAbort.abort();
+    await codex?.close();
+    await dsh?.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

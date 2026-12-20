@@ -1,5 +1,5 @@
 // Answer on the page: every panel gets a Comment box, and the Reply button collects the ask answers, the comments and the remarks
-// into one Markdown reply (replyText) to copy back to the agent, or send directly via window.__amMcp inside an MCP App host.
+// into one Markdown reply (replyText) to copy back to the agent, or send directly via window.__amMcp (MCP App) or the local broker (body[data-am-broker]).
 // Answers, comments and sent snapshots stay in localStorage, serve-state, or MCP server state across reloads.
 // The remark script (remark.js) adds the blocks the reader marked, through window.__amRemarkData, and tells this script about a change
 // with an "am-remark-change" event on the document.
@@ -11,7 +11,11 @@ if (replyBtn) {
   const ui = JSON.parse(replyBtn.dataset.ui);
   const sync = createStateSync({ storeKey: `am-reply:${location.pathname}`, section: 'reply' });
   const mcp = sync.mcp;
-  const canSend = Boolean(mcp?.canSend);
+  const broker = sync.broker;
+  const useMcpSend = Boolean(mcp?.canSend);
+  const brokerDelivery = Boolean(broker?.submit) && !useMcpSend;
+  const canSend = useMcpSend || brokerDelivery;
+  const persistSent = Boolean(mcp || broker?.submit);
   // A preview may draw a mock panel; it gets no comment box and cannot shadow the real panel's id.
   const panels = [...document.querySelectorAll('.am-panel')].filter((panel) => !panel.closest('.am-ask-preview'));
   // An ask inside a preview is part of the drawing, not a decision of the page.
@@ -26,14 +30,137 @@ if (replyBtn) {
   const boxes = new Map();
   const panelControllers = new Map();
   const panelSyncs = [];
+  const panelErrorClearers = [];
   // The bar is built below with the sheet; the handlers that change the counts only call this.
   let refreshBar = () => {};
+  let resetDone = () => {};
+  let resetBatchError = () => {};
   // The textarea a failed copy keeps selected, so the reader can still use the keyboard shortcut.
   let stuck = null;
 
   const saved = sync.load() || {};
-  let sent = normalizeSent(mcp?.restored?.sent ?? saved.sent);
+  let sent = normalizeSent(mcp?.restored?.sent ?? sync.serve?.restored?.sent ?? saved.sent);
   let sendingAll = false;
+  let batchError = '';
+  let batchFailTimer = null;
+  let sendingDone = false;
+  let doneMarked = false;
+  let doneFailTimer = null;
+  let doneBtn = null;
+
+  let lastSessions = [];
+  let targetsLoaded = false;
+  const targetSelects = [];
+  let targetState = brokerDelivery
+    ? reconcileTargets({
+      sessions: [],
+      originSessionId: broker.originSessionId ?? null,
+      originLabel: broker.originLabel ?? null,
+      selectedId: broker.originSessionId ?? null,
+      knownLabels: {},
+    })
+    : { selectedId: '', selectedOnline: false, options: [], knownLabels: {} };
+
+  const renderTargetSelects = () => {
+    if (!brokerDelivery) return;
+    for (const sel of targetSelects) {
+      sel.replaceChildren();
+      if (!targetState.options.length) {
+        const emptyOpt = Object.assign(document.createElement('option'), { value: '', textContent: ui.noTargets });
+        sel.append(emptyOpt);
+        sel.disabled = true;
+        sel.value = '';
+        sel.classList.remove('is-offline');
+        continue;
+      }
+      sel.disabled = false;
+      for (const opt of targetState.options) {
+        const optEl = Object.assign(document.createElement('option'), {
+          value: opt.sessionId,
+          textContent: targetsLoaded ? formatTargetOptionLabel(opt) : opt.label,
+        });
+        optEl.dataset.online = String(Boolean(opt.online));
+        sel.append(optEl);
+      }
+      sel.value = targetState.selectedId;
+      sel.classList.toggle('is-offline', targetsLoaded && !targetState.selectedOnline);
+    }
+  };
+
+  const applyTargets = (sessions) => {
+    if (!brokerDelivery || !Array.isArray(sessions)) return;
+    lastSessions = sessions;
+    targetsLoaded = true;
+    targetState = reconcileTargets({
+      sessions,
+      originSessionId: broker.originSessionId ?? null,
+      originLabel: broker.originLabel ?? null,
+      selectedId: targetState.selectedId,
+      knownLabels: targetState.knownLabels,
+    });
+    renderTargetSelects();
+  };
+
+  const onTargetChange = (nextId) => {
+    if (!brokerDelivery) return;
+    targetState = reconcileTargets({
+      sessions: lastSessions,
+      originSessionId: broker.originSessionId ?? null,
+      originLabel: broker.originLabel ?? null,
+      selectedId: nextId,
+      knownLabels: targetState.knownLabels,
+    });
+    resetBatchError();
+    for (const clear of panelErrorClearers) clear();
+    resetDone();
+    renderTargetSelects();
+    refreshBar();
+  };
+
+  const makeTargetControl = (idSuffix) => {
+    const wrap = Object.assign(document.createElement('span'), { className: 'am-target-wrap' });
+    const label = Object.assign(document.createElement('label'), { className: 'am-target-label', textContent: ui.sendTo });
+    const select = Object.assign(document.createElement('select'), { className: 'am-target-select', id: `am-target-${idSuffix}` });
+    label.htmlFor = select.id;
+    select.setAttribute('aria-label', ui.sendTo);
+    select.addEventListener('change', () => onTargetChange(select.value));
+    wrap.append(label, select);
+    targetSelects.push(select);
+    return wrap;
+  };
+
+  const deliverReply = async ({ kind, markdown, panelId }) => {
+    if (useMcpSend) {
+      await mcp.sendMessage(markdown);
+      return { ok: true };
+    }
+    if (!brokerDelivery) throw createDeliveryError(0, { error: 'send_failed' });
+    if (!targetState.selectedId) {
+      throw createDeliveryError(409, { error: 'session_offline', sessions: lastSessions });
+    }
+    const payload = buildDeliverRequest({
+      targetSessionId: targetState.selectedId,
+      messageId: createMessageId(),
+      kind,
+      markdown,
+      panelId,
+      pageId: broker.pageId,
+    });
+    const res = await fetch(broker.submit, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (Array.isArray(data?.sessions)) applyTargets(data.sessions);
+    if (!res.ok || !data?.ok) throw createDeliveryError(res.status, data);
+    return data;
+  };
 
   // A preview can hold a mock form; those controls are a picture, not the reader's answer.
   const inputsOf = (ask) => [...ask.querySelectorAll('input')].filter((i) => !i.closest('.am-ask-preview'));
@@ -48,8 +175,8 @@ if (replyBtn) {
       asks: Object.fromEntries(asks.map((a) => [keyOf(a), { picked: picked(a), touched: touched.has(a) }])),
       comments: Object.fromEntries([...boxes].map(([id, box]) => [id, box.value]).filter(([, text]) => text.trim())),
     };
-    sync.saveLocal(mcp ? { ...state, sent } : state);
-    sync.saveRemote(mcp ? { reply: state, sent } : { reply: state }, { immediate });
+    sync.saveLocal(persistSent ? { ...state, sent } : state);
+    sync.saveRemote(persistSent ? { reply: state, sent } : { reply: state }, { immediate });
   };
 
   for (const ask of asks) {
@@ -65,6 +192,7 @@ if (replyBtn) {
     const answer = (e) => {
       if (e?.target?.closest?.('.am-ask-preview')) return;
       touched.add(ask);
+      if (doneMarked) resetDone();
       save();
       refreshBar();
     };
@@ -120,6 +248,7 @@ if (replyBtn) {
     btn.setAttribute('aria-expanded', 'false');
     const wrap = Object.assign(document.createElement('div'), { className: 'am-comment', hidden: true });
     let sendingOne = false;
+    let panelError = '';
     let failTimer = null;
     const actions = Object.assign(document.createElement('div'), { className: 'am-comment-actions', hidden: !canSend });
     const status = Object.assign(document.createElement('span'), { className: 'am-comment-status' });
@@ -142,10 +271,18 @@ if (replyBtn) {
       const hasText = Boolean(box.value.trim());
       const isSent = hasText && box.value === (sent.comments[id] ?? '');
       sendOne.disabled = sendingOne || !hasText || isSent;
-      status.textContent = isSent ? ui.sent : '';
-      status.classList.toggle('is-sent', isSent);
+      status.textContent = panelError || (isSent ? ui.sent : '');
+      status.classList.toggle('is-sent', !panelError && isSent);
+      status.classList.toggle('is-error', Boolean(panelError));
+    };
+    const clearPanelError = () => {
+      clearTimeout(failTimer);
+      panelError = '';
+      if (!sendingOne) sendOne.textContent = ui.send;
+      syncPanel();
     };
     panelSyncs.push(syncPanel);
+    panelErrorClearers.push(clearPanelError);
 
     const show = (open) => {
       wrap.hidden = !open;
@@ -157,6 +294,12 @@ if (replyBtn) {
     });
     box.addEventListener('input', () => {
       if (!box.value.trim() && sent.comments[id]) delete sent.comments[id];
+      if (panelError) {
+        clearTimeout(failTimer);
+        panelError = '';
+        sendOne.textContent = ui.send;
+      }
+      if (doneMarked) resetDone();
       btn.classList.toggle('am-comment-btn--on', Boolean(box.value.trim()));
       syncPanel();
       save();
@@ -165,18 +308,25 @@ if (replyBtn) {
     sendOne.addEventListener('click', async () => {
       if (!canSend || sendingOne || !box.value.trim()) return;
       clearTimeout(failTimer);
+      panelError = '';
       sendingOne = true;
       sendOne.textContent = ui.sending;
       syncPanel();
       try {
         const msg = formatReply({ decisions: [], comments: [{ panel: id, title: panelOf(box).title, text: box.value }], remarks: [] });
-        await mcp.sendMessage(msg);
+        await deliverReply({ kind: 'panel', markdown: msg, panelId: id });
         sent = markSentState(sent, { comments: [{ panel: id, text: box.value }] });
         save({ immediate: true });
         sendOne.textContent = ui.send;
-      } catch {
-        sendOne.textContent = ui.sendFailed;
-        failTimer = setTimeout(() => { sendOne.textContent = ui.send; }, 2500);
+      } catch (err) {
+        const errText = isOfflineError(err) ? ui.targetOffline : ui.sendFailed;
+        panelError = errText;
+        sendOne.textContent = errText;
+        failTimer = setTimeout(() => {
+          panelError = '';
+          sendOne.textContent = ui.send;
+          syncPanel();
+        }, 3000);
       } finally {
         sendingOne = false;
         syncPanel();
@@ -404,14 +554,16 @@ if (replyBtn) {
   sheet.setAttribute('aria-label', ui.title);
   sheet.innerHTML = '<div class="am-reply-head"><strong></strong><span></span></div><div class="am-reply-view" tabindex="0"></div><details class="am-reply-raw"><summary></summary><textarea readonly rows="10"></textarea></details><div class="am-reply-actions"><button type="button" class="am-btn am-btn--reply" data-act="send-all"></button><button type="button" class="am-btn" data-act="copy"></button><button type="button" class="am-btn" data-act="close"></button></div>';
   sheet.querySelector('strong').textContent = ui.title;
-  sheet.querySelector('span').textContent = canSend ? ui.hintMcp : ui.hint;
+  sheet.querySelector('span').textContent = useMcpSend ? ui.hintMcp : (brokerDelivery ? ui.hintBroker : ui.hint);
   sheet.querySelector('summary').textContent = ui.raw;
   const view = sheet.querySelector('.am-reply-view');
   const raw = sheet.querySelector('details');
   const text = sheet.querySelector('textarea');
+  const sheetActions = sheet.querySelector('.am-reply-actions');
   const sendAll = sheet.querySelector('[data-act="send-all"]');
   const copy = sheet.querySelector('[data-act="copy"]');
   const close = sheet.querySelector('[data-act="close"]');
+  if (brokerDelivery) sheetActions.prepend(makeTargetControl('sheet'));
   sendAll.textContent = ui.sendAll;
   sendAll.hidden = !canSend;
   if (!canSend) copy.className = 'am-btn am-btn--reply';
@@ -489,33 +641,100 @@ if (replyBtn) {
   const barSend = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--reply', textContent: ui.sendAll, hidden: !canSend });
   preview.addEventListener('click', open);
   barCopy.addEventListener('click', () => copyText(canSend ? (composePending().text || compose()) : compose(), barCopy));
-  bar.append(summary, preview, barCopy, barSend);
+  if (brokerDelivery) {
+    doneBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'am-btn am-btn--done', textContent: ui.doneReading });
+    bar.append(makeTargetControl('bar'), summary, preview, barCopy, barSend, doneBtn);
+    renderTargetSelects();
+  } else {
+    bar.append(summary, preview, barCopy, barSend);
+  }
   document.body.append(bar);
 
-  let batchFailTimer = null;
+  resetBatchError = () => {
+    clearTimeout(batchFailTimer);
+    batchError = '';
+    if (!sendingAll) {
+      barSend.textContent = ui.sendAll;
+      sendAll.textContent = ui.sendAll;
+    }
+  };
+
+  resetDone = () => {
+    if (sendingDone) return;
+    clearTimeout(doneFailTimer);
+    doneMarked = false;
+    if (doneBtn) {
+      doneBtn.disabled = false;
+      doneBtn.textContent = ui.doneReading;
+      doneBtn.classList.remove('is-done', 'is-error');
+    }
+  };
+
+  if (doneBtn) {
+    doneBtn.addEventListener('click', async () => {
+      if (!brokerDelivery || sendingDone || doneMarked) return;
+      clearTimeout(doneFailTimer);
+      batchError = '';
+      sendingDone = true;
+      doneBtn.disabled = true;
+      doneBtn.textContent = ui.sending;
+      doneBtn.classList.remove('is-error');
+      try {
+        await deliverReply({ kind: 'done' });
+        doneMarked = true;
+        doneBtn.disabled = true;
+        doneBtn.textContent = ui.doneSent;
+        doneBtn.classList.add('is-done');
+        refreshBar();
+      } catch (err) {
+        const errText = isOfflineError(err) ? ui.targetOffline : ui.sendFailed;
+        batchError = errText;
+        doneBtn.disabled = false;
+        doneBtn.textContent = errText;
+        doneBtn.classList.add('is-error');
+        refreshBar();
+        doneFailTimer = setTimeout(() => {
+          batchError = '';
+          if (!sendingDone && !doneMarked) {
+            doneBtn.textContent = ui.doneReading;
+            doneBtn.classList.remove('is-error');
+          }
+          refreshBar();
+        }, 3000);
+      } finally {
+        sendingDone = false;
+      }
+    });
+  }
+
   const sendBatch = async (btn) => {
     if (!canSend || sendingAll) return;
     const { pending, text: msg } = composePending();
     if (!pending.hasPending) return;
     clearTimeout(batchFailTimer);
+    batchError = '';
     sendingAll = true;
     btn.textContent = ui.sending;
     barSend.disabled = true;
     sendAll.disabled = true;
     try {
-      await mcp.sendMessage(msg);
+      await deliverReply({ kind: 'batch', markdown: msg });
       sent = markSentState(sent, pending);
       save({ immediate: true });
       for (const fn of panelSyncs) fn();
       if (sheet.open) sheet.close ? sheet.close() : sheet.removeAttribute('open');
       barSend.textContent = ui.sendAll;
       sendAll.textContent = ui.sendAll;
-    } catch {
-      btn.textContent = ui.sendFailed;
+    } catch (err) {
+      const errText = isOfflineError(err) ? ui.targetOffline : ui.sendFailed;
+      batchError = errText;
+      btn.textContent = errText;
       batchFailTimer = setTimeout(() => {
+        batchError = '';
         barSend.textContent = ui.sendAll;
         sendAll.textContent = ui.sendAll;
-      }, 2500);
+        refreshBar();
+      }, 3000);
     } finally {
       sendingAll = false;
       refreshBar();
@@ -524,7 +743,34 @@ if (replyBtn) {
   barSend.addEventListener('click', () => sendBatch(barSend));
   sendAll.addEventListener('click', () => sendBatch(sendAll));
 
-  // The bar shows only the counts that are above zero, and only once there is any input at all.
+  if (brokerDelivery) {
+    if (typeof EventSource === 'function' && broker.targetEvents) {
+      try {
+        const es = new EventSource(broker.targetEvents);
+        es.addEventListener('targets', (ev) => {
+          const parsed = parseTargetsEvent(ev?.data);
+          if (parsed) applyTargets(parsed.sessions);
+        });
+        es.addEventListener('error', () => {
+          // Browser EventSource retries automatically; ignore transient errors silently.
+        });
+      } catch {
+        // Ignore in static or restricted contexts.
+      }
+    }
+    if (broker.targets) {
+      fetch(broker.targets)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (targetsLoaded) return;
+          const parsed = parseTargetsEvent(data);
+          if (parsed) applyTargets(parsed.sessions);
+        })
+        .catch(() => {});
+    }
+  }
+
+  // The bar shows only the counts that are above zero, and only once there is any input at all (or always in broker mode for target + Done).
   refreshBar = () => {
     if (canSend) {
       const pending = computePending({ ...collectData(), sent });
@@ -535,19 +781,34 @@ if (replyBtn) {
       };
       const parts = Object.entries(counts).filter(([, n]) => n > 0).map(([kind, n]) => ui.count[kind].replace('{n}', n));
       if (pending.hasPending) {
-        summary.textContent = parts.join(' · ');
+        summary.textContent = batchError || parts.join(' · ');
+        summary.hidden = false;
+        preview.hidden = false;
+        barCopy.hidden = false;
         barSend.hidden = false;
         barSend.disabled = sendingAll;
         bar.hidden = false;
       } else if (pending.hasAny) {
-        summary.textContent = ui.allSent;
+        summary.textContent = batchError || ui.allSent;
+        summary.hidden = false;
+        preview.hidden = false;
+        barCopy.hidden = false;
+        barSend.hidden = true;
+        bar.hidden = false;
+      } else if (brokerDelivery) {
+        summary.textContent = batchError;
+        summary.hidden = !batchError;
+        preview.hidden = true;
+        barCopy.hidden = true;
         barSend.hidden = true;
         bar.hidden = false;
       } else {
         summary.textContent = '';
+        summary.hidden = false;
         barSend.hidden = true;
         bar.hidden = true;
       }
+      summary.classList.toggle('is-error', Boolean(batchError));
       sendAll.disabled = sendingAll || !pending.hasPending;
       document.body.classList.toggle('am-has-reply-bar', !bar.hidden);
       return;
@@ -562,7 +823,10 @@ if (replyBtn) {
     bar.hidden = !parts.length;
     document.body.classList.toggle('am-has-reply-bar', parts.length > 0);
   };
-  document.addEventListener('am-remark-change', () => refreshBar());
+  document.addEventListener('am-remark-change', () => {
+    if (doneMarked) resetDone();
+    refreshBar();
+  });
   // Saved remarks are restored by remark.js, which runs after this script in the same <script> element: its data is not there yet.
   // A microtask runs when that whole element has finished, so the first count includes them.
   queueMicrotask(() => refreshBar());

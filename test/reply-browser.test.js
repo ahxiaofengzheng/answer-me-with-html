@@ -7,9 +7,11 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
+import { connect as netConnect } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connect, devtoolsUrl, findChrome } from '../src/video/export.js';
 import { startServer, pageLink, pageToken } from '../src/serve.js';
+import { startBroker } from '../src/mcp-broker.js';
 import { getMcpViewerHtml } from '../src/mcp-viewer/asset.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -1155,5 +1157,217 @@ window.__pushToolResult = (structuredContent) => {
     assert.deepEqual(remounted, { popCount: 1, popHidden: true, chipCountA: 1 });
   } finally {
     await new Promise((r) => server.close(r));
+  }
+});
+
+test('broker reply: target selector defaults to origin, routes per-harness, handles offline 409, survives reload, and sends done', { skip: SKIP }, async () => {
+  const home = join(tmp, 'broker-e2e-home');
+  const pagesDir = join(home, 'pages');
+  mkdirSync(pagesDir, { recursive: true });
+  const draft = join(tmp, 'broker-e2e.md');
+  writeFileSync(draft, DRAFT);
+  const pagePath = join(pagesDir, 'broker-e2e.html');
+  execFileSync(process.execPath, [join(ROOT, 'bin/am.js'), 'render', draft, '-o', pagePath, '--no-open'], {
+    env: { ...process.env, AM_NO_UPDATE_CHECK: '1', AM_HOME: home }, stdio: 'pipe',
+  });
+
+  const connectClient = async (ipcPath, info) => {
+    const socket = netConnect(ipcPath);
+    const delivered = [];
+    const waiters = new Map();
+    let buffer = '';
+    const sendMsg = (obj) => socket.write(`${JSON.stringify(obj)}\n`);
+    socket.setEncoding('utf8');
+    await new Promise((res, rej) => {
+      socket.once('connect', res);
+      socket.once('error', rej);
+    });
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      let idx;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.type === 'deliver') {
+          delivered.push(msg);
+          sendMsg({ type: 'ack', id: msg.id, ok: true, status: msg.kind === 'done' ? 'done' : 'received' });
+        } else if (msg.id && waiters.has(msg.id)) {
+          waiters.get(msg.id)(msg);
+          waiters.delete(msg.id);
+        } else if (msg.type === 'registered' && waiters.has('__reg')) {
+          waiters.get('__reg')(msg);
+          waiters.delete('__reg');
+        }
+      }
+    });
+    const regDone = new Promise((res) => waiters.set('__reg', res));
+    sendMsg({ type: 'register', ...info });
+    await regDone;
+    return {
+      socket,
+      delivered,
+      registerPage(page) {
+        const id = `req-${Math.random().toString(36).slice(2)}`;
+        const p = new Promise((res) => waiters.set(id, res));
+        sendMsg({ type: 'register_page', id, sessionId: info.sessionId, ...page });
+        return p;
+      },
+      close() {
+        return new Promise((res) => {
+          if (socket.destroyed) return res();
+          socket.once('close', res);
+          socket.destroy();
+        });
+      },
+    };
+  };
+
+  const waitFor = async (check, ms = 6000) => {
+    for (const start = Date.now(); Date.now() - start < ms;) {
+      if (await check()) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  };
+
+  const broker = await startBroker({ home, idleMs: 60000 });
+  let codex;
+  let dsh;
+  try {
+    codex = await connectClient(broker.ipcPath, {
+      sessionId: 'codex-1', clientName: 'codex', harness: 'codex', label: 'Codex · repo', cwd: home, pid: 201, pagesDir,
+    });
+    dsh = await connectClient(broker.ipcPath, {
+      sessionId: 'dsh-1', clientName: 'dsh', harness: 'dsh', label: 'DSH · repo', cwd: home, pid: 202, pagesDir,
+    });
+    const reg = await codex.registerPage({ pageId: 'broker-e2e', filePath: pagePath, pagesDir });
+
+    const loaded = cdp.once('Page.loadEventFired');
+    await send('Page.navigate', { url: reg.url });
+    await loaded;
+
+    // Wait for SSE to populate both sessions; bar stays visible on load with codex selected and Done enabled.
+    assert.ok(await waitFor(() => evaluate(`document.querySelectorAll('.am-reply-bar .am-target-select option').length === 2`)), 'target select populated with 2 sessions');
+    const initial = await evaluate(`(() => {
+      const bar = document.querySelector('.am-reply-bar');
+      const sel = bar.querySelector('.am-target-select');
+      const done = bar.querySelector('.am-btn--done');
+      return {
+        barHidden: bar.hidden,
+        hasBodyClass: document.body.classList.contains('am-has-reply-bar'),
+        selected: sel.value,
+        doneDisabled: done.disabled,
+        doneText: done.textContent,
+      };
+    })()`);
+    assert.deepEqual(initial, {
+      barHidden: false,
+      hasBodyClass: true,
+      selected: 'codex-1',
+      doneDisabled: false,
+      doneText: 'Done',
+    });
+
+    // Per-panel Send and batch Send all deliver ONLY to codex.
+    await evaluate(`(() => {
+      document.querySelector('#panel-A .am-comment-btn').click();
+      const boxA = document.querySelector('#panel-A .am-comment-input');
+      boxA.value = 'Note for codex panel A';
+      boxA.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#panel-A .am-btn--send-one').click();
+    })()`);
+    assert.ok(await waitFor(() => codex.delivered.length === 1), 'codex received panel A comment');
+    assert.equal(codex.delivered[0].kind, 'panel');
+    assert.equal(dsh.delivered.length, 0);
+
+    await evaluate(`(() => {
+      document.querySelector('input[value="Memcached"]').click();
+      document.querySelector('.am-reply-bar .am-btn--reply').click();
+    })()`);
+    assert.ok(await waitFor(() => codex.delivered.length === 2), 'codex received batch reply');
+    assert.equal(codex.delivered[1].kind, 'batch');
+    assert.ok(codex.delivered[1].markdown.includes('Memcached'));
+    assert.equal(dsh.delivered.length, 0);
+
+    // Switch <select> to dsh, verify dialog <select> syncs, send second comment -> ONLY dsh receives it.
+    const syncedValue = await evaluate(`(() => {
+      const sel = document.querySelector('.am-reply-bar .am-target-select');
+      sel.value = 'dsh-1';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return document.querySelector('dialog.am-reply .am-target-select').value;
+    })()`);
+    assert.equal(syncedValue, 'dsh-1');
+
+    await evaluate(`(() => {
+      document.querySelector('#panel-C .am-comment-btn').click();
+      const boxC = document.querySelector('#panel-C .am-comment-input');
+      boxC.value = 'Note for dsh panel C';
+      boxC.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#panel-C .am-btn--send-one').click();
+    })()`);
+    assert.ok(await waitFor(() => dsh.delivered.length === 1), 'dsh received panel C comment');
+    assert.ok(dsh.delivered[0].markdown.includes('Note for dsh panel C'));
+    assert.equal(codex.delivered.length, 2);
+
+    // Disconnect dsh -> SSE marks dsh offline -> sending fails with Target session offline, preserves textarea, and does not mark sent.
+    await dsh.close();
+    assert.ok(await waitFor(() => evaluate(`(() => {
+      const sel = document.querySelector('.am-reply-bar .am-target-select');
+      const opt = [...sel.options].find((o) => o.value === 'dsh-1');
+      return sel.value === 'dsh-1' && Boolean(opt && opt.textContent.includes('(offline)'));
+    })()`)), 'SSE marked disconnected dsh offline without switching away');
+
+    await evaluate(`(() => {
+      const boxC = document.querySelector('#panel-C .am-comment-input');
+      boxC.value = 'Unsent offline note';
+      boxC.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#panel-C .am-btn--send-one').click();
+    })()`);
+    assert.ok(await waitFor(() => evaluate(`document.querySelector('#panel-C .am-comment-status').textContent === 'Target session offline'`)), 'offline error shown on panel C');
+    const afterOffline = await evaluate(`({
+      value: document.querySelector('#panel-C .am-comment-input').value,
+      btnDisabled: document.querySelector('#panel-C .am-btn--send-one').disabled,
+    })`);
+    assert.deepEqual(afterOffline, { value: 'Unsent offline note', btnDisabled: false });
+    assert.equal(codex.delivered.length, 2, 'offline delivery must not fall back to codex');
+
+    // Wait briefly for debounced PUT /r/ state save, then reload via Page.reload.
+    await new Promise((r) => setTimeout(r, 600));
+    const reloaded = cdp.once('Page.loadEventFired');
+    await send('Page.reload', {});
+    await reloaded;
+    assert.ok(await waitFor(() => evaluate(`document.querySelectorAll('.am-reply-bar .am-target-select option').length >= 1`)));
+    assert.equal(codex.delivered.some((m) => m.kind === 'done'), false, 'reload must not send done');
+    const afterReload = await evaluate(`({
+      memcached: document.querySelector('input[value="Memcached"]').checked,
+      noteA: document.querySelector('#panel-A .am-comment-input').value,
+      statusA: document.querySelector('#panel-A .am-comment-status').textContent,
+      noteC: document.querySelector('#panel-C .am-comment-input').value,
+      statusC: document.querySelector('#panel-C .am-comment-status').textContent,
+      selected: document.querySelector('.am-reply-bar .am-target-select').value,
+    })`);
+    assert.deepEqual(afterReload, {
+      memcached: true,
+      noteA: 'Note for codex panel A',
+      statusA: 'Sent ✓',
+      noteC: 'Unsent offline note',
+      statusC: '',
+      selected: 'codex-1',
+    });
+
+    // Click Done -> codex receives kind: 'done' and button turns Done ✓ (disabled).
+    await evaluate(`document.querySelector('.am-btn--done').click()`);
+    assert.ok(await waitFor(() => codex.delivered.some((m) => m.kind === 'done')), 'codex received done');
+    const doneState = await evaluate(`(() => {
+      const btn = document.querySelector('.am-btn--done');
+      return { text: btn.textContent, disabled: btn.disabled };
+    })()`);
+    assert.deepEqual(doneState, { text: 'Done ✓', disabled: true });
+  } finally {
+    await codex?.close();
+    await dsh?.close();
+    await broker.close();
   }
 });
