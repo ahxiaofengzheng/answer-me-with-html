@@ -334,6 +334,77 @@ test('install: upsertTomlMcpServer preserves unrelated tables, multiline arrays,
   assert.equal(upsertTomlMcpServer(updated, 'answer-me-with-html', entry), updated);
 });
 
+test('install: upsertTomlMcpServer handles quoted brackets and rejects unbalanced headers', async () => {
+  const { upsertTomlMcpServer } = await import('../src/harness-install.js');
+  const entry = { command: 'node', args: ['C:\\am-mcp.mjs'], tool_timeout_sec: 1800 };
+
+  const codexConfig = [
+    '[mcp_servers.answer-me-with-html]',
+    'command = "old"',
+    'tool_timeout_sec = 60',
+    '',
+    '[projects."D:\\\\work\\\\[v2]\\\\app"]',
+    'trust_level = "trusted"',
+    '',
+    '[mcp_servers."quoted]name"]',
+    'command = "keep-quoted"',
+    '',
+    '[[projects]]',
+    'path = "D:\\\\next\\\\[id]"',
+    '',
+    '[notice]',
+    'hide = true',
+    '',
+  ].join('\n');
+
+  const updated = upsertTomlMcpServer(codexConfig, 'answer-me-with-html', entry);
+  assert.ok(!updated.includes('command = "old"'));
+  assert.ok(updated.includes('[projects."D:\\\\work\\\\[v2]\\\\app"]\ntrust_level = "trusted"'));
+  assert.ok(updated.includes('[mcp_servers."quoted]name"]\ncommand = "keep-quoted"'));
+  assert.ok(updated.includes('[[projects]]\npath = "D:\\\\next\\\\[id]"'));
+  assert.ok(updated.includes('[notice]\nhide = true'));
+  assert.equal(upsertTomlMcpServer(updated, 'answer-me-with-html', entry), updated);
+
+  // Unbalanced or empty bracket lines must not prematurely terminate the target table.
+  const unbalanced = [
+    '[mcp_servers.answer-me-with-html]',
+    'command = "old"',
+    '[a]]',
+    '[]',
+    '[[]]',
+    'leftover = "drop"',
+    '',
+    '[valid.next]',
+    'keep = true',
+    '',
+  ].join('\n');
+
+  const cleaned = upsertTomlMcpServer(unbalanced, 'answer-me-with-html', entry);
+  assert.ok(!cleaned.includes('[a]]'));
+  assert.ok(!cleaned.includes('[]'));
+  assert.ok(!cleaned.includes('[[]]'));
+  assert.ok(!cleaned.includes('leftover = "drop"'));
+  assert.ok(cleaned.includes('[valid.next]\nkeep = true'));
+
+  const unclosedArrayHeader = [
+    '[mcp_servers.answer-me-with-html]',
+    'command = "old"',
+    '[[a]',
+    'leftover = "drop"',
+    '',
+  ].join('\n');
+  const cleanedArray = upsertTomlMcpServer(unclosedArrayHeader, 'answer-me-with-html', entry);
+  assert.ok(!cleanedArray.includes('[[a]'));
+  assert.ok(!cleanedArray.includes('leftover = "drop"'));
+
+  const quotedTargetUpdated = upsertTomlMcpServer(updated, 'quoted]name', { command: 'new-quoted', args: [] });
+  assert.ok(quotedTargetUpdated.includes('[mcp_servers."quoted]name"]\ncommand = "new-quoted"'));
+  assert.ok(!quotedTargetUpdated.includes('command = "keep-quoted"'));
+  assert.ok(quotedTargetUpdated.includes('[projects."D:\\\\work\\\\[v2]\\\\app"]\ntrust_level = "trusted"'));
+  assert.ok(quotedTargetUpdated.includes('[[projects]]\npath = "D:\\\\next\\\\[id]"'));
+  assert.ok(quotedTargetUpdated.includes('[notice]\nhide = true'));
+});
+
 test('install: installHarness handles codex, grok, claude, antigravity, dsh, and print', async () => {
   const { installHarness } = await import('../src/harness-install.js');
   const tmp = mkdtempSync(join(tmpdir(), 'am-harness-'));

@@ -121,7 +121,51 @@ function scanTomlLineState(line, state) {
 }
 
 function isSectionHeader(line) {
-  return /^\s*\[\[?[^\r\n\]]+\]?\]\s*(?:#.*)?$/.test(line);
+  let i = 0;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  if (line[i] !== '[') return false;
+  const isArrayTable = line[i + 1] === '[';
+  i += isArrayTable ? 2 : 1;
+  const keyStart = i;
+  let inBasic = false;
+  let inLiteral = false;
+  let hasKeyContent = false;
+  let closed = false;
+
+  while (i < line.length) {
+    const ch = line[i];
+    if (inBasic) {
+      if (ch === '\\') i += 2;
+      else if (ch === '"') { inBasic = false; i += 1; }
+      else i += 1;
+      continue;
+    }
+    if (inLiteral) {
+      if (ch === "'") inLiteral = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') { inBasic = true; hasKeyContent = true; i += 1; continue; }
+    if (ch === "'") { inLiteral = true; hasKeyContent = true; i += 1; continue; }
+    if (ch === '#' || ch === '[') return false;
+    if (ch === ']') {
+      if (i === keyStart || !hasKeyContent) return false;
+      if (isArrayTable) {
+        if (line[i + 1] !== ']') return false;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      closed = true;
+      break;
+    }
+    if (ch !== ' ' && ch !== '\t') hasKeyContent = true;
+    i += 1;
+  }
+
+  if (!closed) return false;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  return i === line.length || line[i] === '#';
 }
 
 function isTargetHeader(line, serverName) {
