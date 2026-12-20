@@ -9,6 +9,20 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { EXTENSION_ID, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { createMcpServer } from '../src/mcp.js';
+import {
+  MAX_STATE_BYTES,
+  normalizePageId,
+  pageIdFromFile,
+  managedPageFolders,
+  findPageById,
+  resolveExplicitPage,
+  mcpStatePath,
+  readMcpState,
+  writeMcpState,
+  mergeState,
+  hasPendingFeedback,
+  listManagedPages,
+} from '../src/mcp-state.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const VIEWER_URI = 'ui://answer-me-with-html/viewer.html';
@@ -302,5 +316,63 @@ test('stdio transport: bin/am-mcp.js, am-mcp.mjs bundle, and am mcp CLI initiali
       await client.close();
       rmSync(home, { recursive: true, force: true });
     }
+  }
+});
+
+test('mcp-state helpers: pageId normalization, page lookup, state read/write/merge, and pending detection', () => {
+  assert.equal(MAX_STATE_BYTES, 64 * 1024);
+  assert.equal(normalizePageId('my-page.html'), 'my-page');
+  assert.equal(normalizePageId('  demo_1  '), 'demo_1');
+  assert.equal(normalizePageId('../evil'), null);
+  assert.equal(normalizePageId('.hidden'), null);
+  assert.equal(pageIdFromFile('/tmp/pages/hello.html'), 'hello');
+
+  const home = makeHome();
+  try {
+    const pages = join(home, 'pages');
+    mkdirSync(pages, { recursive: true });
+    const pageFile = join(pages, 'alpha.html');
+    writeFileSync(pageFile, '<!doctype html><html><head><title>Alpha Title</title></head><body>Hi</body></html>');
+    const env = { ...process.env, AM_HOME: home };
+    const config = { values: {} };
+
+    assert.ok(managedPageFolders(env, config).includes(pages));
+    const found = findPageById('alpha', env, config);
+    assert.deepEqual(found, { pageId: 'alpha', filePath: pageFile });
+    assert.deepEqual(resolveExplicitPage({ page_id: 'alpha' }, env, config, ROOT), found);
+    assert.deepEqual(resolveExplicitPage({ page: pageFile }, env, config, ROOT), found);
+    assert.ok(resolveExplicitPage({ page_id: 'missing' }, env, config, ROOT).error);
+
+    assert.equal(mcpStatePath(home, 'alpha'), join(home, 'mcp-state', 'alpha.json'));
+    assert.deepEqual(readMcpState('alpha', env), {});
+
+    const initial = { reply: { comments: { a: 'Draft' } }, version: '100:20:3' };
+    const written = writeMcpState('alpha', initial, env);
+    assert.ok(written.file);
+    assert.deepEqual(readMcpState('alpha', env), initial);
+
+    const merged = mergeState(readMcpState('alpha', env), {
+      remark: [{ key: 'k1', kind: 'keep', note: 'Check' }],
+      sent: { comments: {}, asks: {}, remarks: {} },
+    });
+    assert.equal(merged.version, '100:20:3');
+    assert.equal(merged.reply.comments.a, 'Draft');
+    assert.equal(merged.remark[0].note, 'Check');
+    assert.equal(hasPendingFeedback(merged), true);
+    writeMcpState('alpha', merged, env);
+
+    const listedPending = listManagedPages(env, config, 10).filter((p) => p.filePath === pageFile);
+    assert.equal(listedPending.length, 1);
+    assert.equal(listedPending[0].title, 'Alpha Title');
+    assert.equal(listedPending[0].hasPendingFeedback, true);
+
+    const sentMerged = mergeState(merged, {
+      sent: { comments: { a: 'Draft' }, asks: {}, remarks: { k1: 'keep\0Check' } },
+    });
+    writeMcpState('alpha', sentMerged, env);
+    const listedSent = listManagedPages(env, config, 10).filter((p) => p.filePath === pageFile);
+    assert.equal(listedSent[0].hasPendingFeedback, false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

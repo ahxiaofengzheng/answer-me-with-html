@@ -582,6 +582,20 @@ test('serve events: the state attributes and the reload script find an upper-cas
   assert.match(out, /<\/script>\n<\/BODY>/, 'the reload script still goes before the closing body tag');
 });
 
+test('serve broker: withLiveReload embeds escaped data-am-broker attribute when broker option is provided', () => {
+  const broker = { submit: '/m/tok/a.html', originSessionId: 's1', extra: 'a&b"$&<x>' };
+  const out = withLiveReload('<html><body>Hi</body></html>', '/e/tok/a.html', undefined, broker);
+  assert.doesNotMatch(out, /data-am-save=/);
+  const m = out.match(/<body[^>]* data-am-broker="([^"]*)">/);
+  assert.ok(m, 'data-am-broker attribute is present on <body>');
+  assert.doesNotMatch(m[1], /["<>]/, 'attribute value is HTML-escaped');
+  assert.deepEqual(JSON.parse(unescapeHtml(m[1])), broker);
+
+  const both = withLiveReload('<html><body>Hi</body></html>', '/e/tok/a.html', { save: '/r/tok/a.html' }, { submit: '/m/tok/a.html', originSessionId: 's1' });
+  assert.match(both, /data-am-save="\/r\/tok\/a\.html"/);
+  assert.match(both, /data-am-broker="/);
+});
+
 test('serve state: a page saves its answers, and the next open gets them back', async () => {
   const page = renderDoc('---\nlang: en\n---\n## A\nText', {}, {}, {}).html;
   writeFileSync(join(home, 'pages', 'state.html'), page);
