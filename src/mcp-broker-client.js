@@ -275,6 +275,16 @@ export function createBrokerClient({
           throw new Error('broker_closed');
         }
 
+        if (!socket || socket.destroyed || socket.closed || !socket.writable) {
+          if (socket) {
+            const stale = socket;
+            socket = null;
+            stale.destroy();
+          }
+          brokerInfo = null;
+          throw new Error('broker_disconnected');
+        }
+
         brokerInfo = {
           port: reg.port,
           secret: ensured.secret,

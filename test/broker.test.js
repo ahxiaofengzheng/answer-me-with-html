@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { spawn } from 'node:child_process';
-import { createServer as createNetServer, connect } from 'node:net';
+import { createServer as createNetServer, connect, Socket } from 'node:net';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1084,6 +1084,103 @@ test('broker-client: heartbeat, AbortSignal cleanup, and 500-entry FIFO messageI
   } finally {
     await client.close();
     serverSocket?.destroy();
+    await new Promise((resolve) => fakeBroker.close(resolve));
+    if (process.platform !== 'win32') rmSync(paths.ipcPath, { force: true });
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker-client: disconnect immediately after registered rejects connect() cleanly and allows reconnect', async () => {
+  const fx = makeFixture();
+  const paths = brokerPaths(fx.home, fx.env);
+  mkdirSync(paths.runtimeDir, { recursive: true });
+  const sockets = new Set();
+  let registerCount = 0;
+
+  const fakeBroker = createNetServer((socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    socket.setEncoding('utf8');
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.type === 'hello') {
+          socket.write(`${JSON.stringify({ type: 'hello_ok', port: 43211, secret: 'sec', ipcPath: paths.ipcPath })}\n`);
+        } else if (msg.type === 'register') {
+          registerCount += 1;
+          const reg = `${JSON.stringify({
+            type: 'registered',
+            sessionId: msg.sessionId,
+            port: 43211,
+            baseUrl: 'http://127.0.0.1:43211',
+          })}\n`;
+          if (registerCount === 1) {
+            socket.end(reg);
+          } else {
+            socket.write(reg);
+          }
+        } else if (msg.type === 'register_page') {
+          socket.write(`${JSON.stringify({
+            type: 'page_registered',
+            id: msg.id,
+            token: 'tok-ok',
+            url: `http://127.0.0.1:43211/p/tok-ok/${fx.fileName}`,
+          })}\n`);
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => fakeBroker.listen(paths.ipcPath, resolve));
+  const client = createBrokerClient({
+    home: fx.home,
+    env: fx.env,
+    cwd: fx.home,
+    scriptPath: BIN_MCP,
+    clientInfo: { name: 'codex' },
+    pagesDir: fx.pagesDir,
+  });
+
+  // Deterministically deliver 'close' after 'registered' is handled and before the await microtask resumes.
+  const origEmit = Socket.prototype.emit;
+  let injectedClose = false;
+  Socket.prototype.emit = function emitWithEarlyClose(event, ...args) {
+    const result = origEmit.call(this, event, ...args);
+    if (!injectedClose && event === 'data' && String(args[0]).includes(client.sessionId) && String(args[0]).includes('"registered"')) {
+      injectedClose = true;
+      origEmit.call(this, 'close', false);
+      this.destroy();
+    }
+    return result;
+  };
+
+  try {
+    await assert.rejects(() => client.connect(), { message: 'broker_disconnected' });
+    assert.equal(injectedClose, true);
+    assert.equal(registerCount, 1);
+
+    Socket.prototype.emit = origEmit;
+    const conn = await client.connect();
+    assert.equal(registerCount, 2);
+    assert.equal(conn.sessionId, client.sessionId);
+    assert.equal(conn.port, 43211);
+
+    const reg = await client.registerPage({
+      pageId: fx.pageId,
+      filePath: fx.filePath,
+      pagesDir: fx.pagesDir,
+    });
+    assert.equal(reg.token, 'tok-ok');
+  } finally {
+    Socket.prototype.emit = origEmit;
+    await client.close();
+    for (const s of sockets) s.destroy();
     await new Promise((resolve) => fakeBroker.close(resolve));
     if (process.platform !== 'win32') rmSync(paths.ipcPath, { force: true });
     rmSync(fx.home, { recursive: true, force: true });
