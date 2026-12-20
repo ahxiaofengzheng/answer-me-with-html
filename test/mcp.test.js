@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, utimesSync, existsSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, utimesSync, existsSync, symlinkSync } from 'node:fs';
+import { join, basename, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -12,10 +12,12 @@ import { EXTENSION_ID, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps
 import { createMcpServer } from '../src/mcp.js';
 import { shouldOpen as pageIoShouldOpen } from '../src/page-io.js';
 import { shouldOpen as cliShouldOpen } from '../src/cli.js';
+import { ensureWorkspacePagesDir, registerWorkspace } from '../src/workspaces.js';
 import {
   MAX_STATE_BYTES,
   normalizePageId,
   pageIdFromFile,
+  stateKeyForPage,
   managedPageFolders,
   findPageById,
   resolveExplicitPage,
@@ -467,7 +469,7 @@ test('mcp-state helpers: pageId normalization, page lookup, state read/write/mer
 
     assert.ok(managedPageFolders(env, config).includes(pages));
     const found = findPageById('alpha', env, config);
-    assert.deepEqual(found, { pageId: 'alpha', filePath: pageFile });
+    assert.deepEqual(found, { pageId: 'alpha', filePath: pageFile, workspaceRoot: null });
     assert.deepEqual(resolveExplicitPage({ page_id: 'alpha' }, env, config, ROOT), found);
     assert.deepEqual(resolveExplicitPage({ page: pageFile }, env, config, ROOT), found);
     assert.ok(resolveExplicitPage({ page_id: 'missing' }, env, config, ROOT).error);
@@ -1056,5 +1058,272 @@ test('mcp-state preservation: am_app_save_state without version and am_render pa
     await pair.close();
     await waitForBrokerCleanup(home);
     cleanupHome(home);
+  }
+});
+
+const isWinTest = process.platform === 'win32';
+function makeTestDirLink(target, linkPath) {
+  symlinkSync(target, linkPath, isWinTest ? 'junction' : 'dir');
+}
+const canDirLink = (() => {
+  const probe = mkdtempSync(join(tmpdir(), 'am-mcp-dlink-'));
+  const target = join(probe, 't');
+  mkdirSync(target);
+  try {
+    makeTestDirLink(target, join(probe, 'l'));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
+const canFileLink = (() => {
+  const probe = mkdtempSync(join(tmpdir(), 'am-mcp-flink-'));
+  const target = join(probe, 't.html');
+  writeFileSync(target, '<html></html>');
+  try {
+    symlinkSync(target, join(probe, 'l.html'));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
+
+test('mcp-state scoped pageId: normalizePageId, pageIdFromFile, and collision-free stateKeyForPage', () => {
+  assert.equal(normalizePageId('my-page.html'), 'my-page');
+  assert.equal(normalizePageId('demo_1'), 'demo_1');
+  assert.equal(normalizePageId('2026-12-20-dsh/01-overview'), '2026-12-20-dsh/01-overview');
+  assert.equal(normalizePageId('2026-12-20-dsh/01-overview.html'), '2026-12-20-dsh/01-overview');
+  assert.equal(normalizePageId('2026-12-20-dsh\\01-overview'), '2026-12-20-dsh/01-overview');
+
+  for (const bad of ['a/b/c', '../evil', '.hidden', '.hidden/a', 'a/.hidden', '中文/01-a', '', '2026-12-20-dsh/', '/01-a', 'a\x00b']) {
+    assert.equal(normalizePageId(bad), null, `Expected reject for ${JSON.stringify(bad)}`);
+  }
+
+  const base = makeHome();
+  try {
+    const env = makeIsolatedEnv(base);
+    const repoA = join(base, 'repo-a');
+    const repoB = join(base, 'repo-b');
+    const fileA = join(repoA, '.answer-me-with-html', '2026-12-20-setup', '01-overview.html');
+    const fileB = join(repoB, '.answer-me-with-html', '2026-12-20-setup', '01-overview.html');
+    mkdirSync(join(repoA, '.answer-me-with-html', '2026-12-20-setup'), { recursive: true });
+    mkdirSync(join(repoB, '.answer-me-with-html', '2026-12-20-setup'), { recursive: true });
+    writeFileSync(fileA, '<html><head><title>Repo A</title></head><body>A</body></html>');
+    writeFileSync(fileB, '<html><head><title>Repo B</title></head><body>B</body></html>');
+
+    const scopedId = '2026-12-20-setup/01-overview';
+    assert.equal(pageIdFromFile(fileA, env), scopedId);
+    assert.equal(pageIdFromFile(fileB, env), scopedId);
+
+    const keyA = stateKeyForPage(scopedId, fileA, { workspace: true });
+    const keyB = stateKeyForPage(scopedId, fileB, { workspace: true });
+    assert.match(keyA, /^ws-[a-f0-9]{24}$/);
+    assert.match(keyB, /^ws-[a-f0-9]{24}$/);
+    assert.notEqual(keyA, keyB);
+    assert.equal(stateKeyForPage(scopedId, fileA), keyA);
+
+    const expectedPathA = join(base, 'mcp-state', `${keyA}.json`);
+    assert.equal(mcpStatePath(base, scopedId, { filePath: fileA, workspace: true }), expectedPathA);
+    assert.equal(mcpStatePath(base, '../evil'), null);
+
+    // Custom global pages_dir retains exact flat <pageId>.json state key
+    const customFile = join(base, 'custom-pages', 'demo-page.html');
+    assert.equal(stateKeyForPage('demo-page', customFile), 'demo-page');
+    assert.equal(mcpStatePath(base, 'demo-page', { filePath: customFile }), join(base, 'mcp-state', 'demo-page.json'));
+
+    if (isWinTest) {
+      const upper = resolve(fileA).replace(/^[a-z]:/, (m) => m.toUpperCase());
+      const lower = resolve(fileA).replace(/^[A-Z]:/, (m) => m.toLowerCase());
+      assert.equal(stateKeyForPage(scopedId, upper, { workspace: true }), stateKeyForPage(scopedId, lower, { workspace: true }));
+    }
+
+    // State isolation across Repo A and Repo B with identical scoped pageId
+    const wA = writeMcpState(scopedId, { reply: { comments: { c: 'from-A' } } }, env, { filePath: fileA, workspace: true });
+    const wB = writeMcpState(scopedId, { reply: { comments: { c: 'from-B' } } }, env, { filePath: fileB, workspace: true });
+    assert.equal(wA.path, expectedPathA);
+    assert.notEqual(wA.path, wB.path);
+    assert.deepEqual(readMcpState(scopedId, env, { filePath: fileA, workspace: true }), { reply: { comments: { c: 'from-A' } } });
+    assert.deepEqual(readMcpState(scopedId, env, { filePath: fileB, workspace: true }), { reply: { comments: { c: 'from-B' } } });
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('mcp-state workspace lookup: listManagedPages, findPageById disambiguation, resolveExplicitPage, and symlink rejection', () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    const env = makeIsolatedEnv(home);
+    const config = { values: {} };
+    const globalPages = join(home, 'pages');
+    mkdirSync(globalPages, { recursive: true });
+    const globalFile = join(globalPages, 'global-note.html');
+    writeFileSync(globalFile, '<html><head><title>Global Note</title></head><body>G</body></html>');
+
+    const repoA = join(base, 'repo-alpha');
+    const repoB = join(base, 'repo-beta');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    assert.equal(ensureWorkspacePagesDir(repoA, env).ok, true);
+    assert.equal(ensureWorkspacePagesDir(repoB, env).ok, true);
+
+    const sessionA = join(repoA, '.answer-me-with-html', '2026-12-20-setup');
+    const sessionB = join(repoB, '.answer-me-with-html', '2026-12-20-setup');
+    mkdirSync(sessionA, { recursive: true });
+    mkdirSync(sessionB, { recursive: true });
+
+    const fileA = join(sessionA, '01-overview.html');
+    const fileB = join(sessionB, '01-overview.html');
+    writeFileSync(fileA, '<html><head><title>Alpha Overview</title></head><body>A</body></html>');
+    writeFileSync(fileB, '<html><head><title>Beta Overview</title></head><body>B</body></html>');
+
+    // Noise that must be skipped: 0-level .html, 2-level nested .html, .gitignore
+    writeFileSync(join(repoA, '.answer-me-with-html', 'stray.html'), '<html></html>');
+    mkdirSync(join(sessionA, 'nested'), { recursive: true });
+    writeFileSync(join(sessionA, 'nested', 'deep.html'), '<html></html>');
+
+    // Symlinked session dir and symlinked .html inside workspace must be skipped/rejected (checked in dedicated skip-guarded test below)
+
+    // Register Repo A then Repo B so Repo B has newer lastUsedAt in workspaces.json
+    assert.equal(registerWorkspace(repoA, env), true);
+    const now = Date.now();
+    // Ensure deterministic ordering even if Date.now() ticks are identical
+    const idxFile = join(home, 'workspaces.json');
+    assert.equal(registerWorkspace(repoB, env), true);
+    const idxJson = JSON.parse(readFileSync(idxFile, 'utf8'));
+    idxJson.workspaces = idxJson.workspaces.map((w) => ({
+      ...w,
+      lastUsedAt: resolve(w.root) === resolve(repoB) ? now + 5000 : now,
+    }));
+    writeFileSync(idxFile, JSON.stringify(idxJson, null, 2));
+
+    // managedPageFolders keeps returning an Array<string>
+    const folders = managedPageFolders(env, config, { workspaceRoot: repoA });
+    assert.ok(Array.isArray(folders));
+    assert.ok(folders.includes(resolve(globalPages)));
+    assert.ok(folders.includes(resolve(join(repoA, '.answer-me-with-html'))));
+    assert.ok(folders.includes(resolve(join(repoB, '.answer-me-with-html'))));
+
+    // Pending feedback isolated per workspace in listManagedPages
+    writeMcpState('2026-12-20-setup/01-overview', { reply: { comments: { p: 'draft-A' } } }, env, { filePath: fileA, workspace: true });
+
+    const t0 = new Date(now - 20_000);
+    const t1 = new Date(now - 10_000);
+    const t2 = new Date(now);
+    utimesSync(globalFile, t0, t0);
+    utimesSync(fileA, t1, t1);
+    utimesSync(fileB, t2, t2);
+
+    const listed = listManagedPages(env, config, 50, { workspaceRoot: repoA });
+    assert.equal(listed.length, 3);
+    assert.deepEqual(listed.map((p) => p.filePath), [resolve(fileB), resolve(fileA), resolve(globalFile)]);
+    assert.equal(listed[0].pageId, '2026-12-20-setup/01-overview');
+    assert.equal(listed[0].session, '2026-12-20-setup');
+    assert.equal(listed[0].workspaceRoot, resolve(repoB));
+    assert.equal(listed[0].workspaceName, 'repo-beta');
+    assert.equal(listed[0].scope, 'workspace');
+    assert.equal(listed[0].hasPendingFeedback, false);
+
+    assert.equal(listed[1].workspaceRoot, resolve(repoA));
+    assert.equal(listed[1].workspaceName, 'repo-alpha');
+    assert.equal(listed[1].scope, 'workspace');
+    assert.equal(listed[1].hasPendingFeedback, true);
+
+    assert.equal(listed[2].pageId, 'global-note');
+    assert.equal(listed[2].session, null);
+    assert.equal(listed[2].workspaceRoot, null);
+    assert.equal(listed[2].workspaceName, null);
+    assert.equal(listed[2].scope, 'global');
+
+    const wsOnly = listManagedPages(env, config, 50, { workspaceRoot: repoA, excludeGlobal: true });
+    assert.equal(wsOnly.length, 2);
+    assert.ok(wsOnly.every((p) => p.scope === 'workspace'));
+
+    // Cross-repo lookup precedence:
+    // 1. Active workspaceRoot (repoA) beats newer indexed repoB
+    assert.deepEqual(
+      findPageById('2026-12-20-setup/01-overview', env, config, { workspaceRoot: repoA }),
+      { pageId: '2026-12-20-setup/01-overview', filePath: resolve(fileA), workspaceRoot: resolve(repoA) },
+    );
+    // 2. When workspaceRoot is null, newest-used indexed workspace (repoB) wins
+    assert.deepEqual(
+      findPageById('2026-12-20-setup/01-overview', env, config),
+      { pageId: '2026-12-20-setup/01-overview', filePath: resolve(fileB), workspaceRoot: resolve(repoB) },
+    );
+    // 3. Explicit filePath overrides even when workspaceRoot is null or points elsewhere
+    assert.deepEqual(
+      findPageById('2026-12-20-setup/01-overview', env, config, { filePath: fileA }),
+      { pageId: '2026-12-20-setup/01-overview', filePath: resolve(fileA), workspaceRoot: resolve(repoA) },
+    );
+    assert.deepEqual(
+      findPageById('2026-12-20-setup/01-overview', env, config, { workspaceRoot: repoB, filePath: fileA }),
+      { pageId: '2026-12-20-setup/01-overview', filePath: resolve(fileA), workspaceRoot: resolve(repoA) },
+    );
+
+    // resolveExplicitPage accepts 2-level workspace paths and rejects non-workspace / bad depth
+    assert.deepEqual(
+      resolveExplicitPage({ page: fileA }, env, config, base),
+      { pageId: '2026-12-20-setup/01-overview', filePath: resolve(fileA), workspaceRoot: resolve(repoA) },
+    );
+    assert.ok(resolveExplicitPage({ page: join(repoA, '.answer-me-with-html', 'stray.html') }, env, config, base).error);
+    assert.ok(resolveExplicitPage({ page: join(sessionA, 'nested', 'deep.html') }, env, config, base).error);
+
+    const outsidePlain = join(base, 'not-managed.html');
+    writeFileSync(outsidePlain, '<html></html>');
+    assert.ok(resolveExplicitPage({ page: outsidePlain }, env, config, base).error);
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('mcp-state workspace lookup: skips and rejects symlinked session dirs and .html files', {
+  skip: (canDirLink || canFileLink) ? false : 'cannot create directory links/symlinks in this environment',
+}, () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    const env = makeIsolatedEnv(home);
+    const config = { values: {} };
+    const repo = join(base, 'repo-symlinks');
+    const session = join(repo, '.answer-me-with-html', '2026-12-20-setup');
+    mkdirSync(session, { recursive: true });
+    assert.equal(ensureWorkspacePagesDir(repo, env).ok, true);
+    const realFile = join(session, '01-real.html');
+    writeFileSync(realFile, '<html><head><title>Real</title></head></html>');
+
+    let linkSessionFile = null;
+    let linkHtmlFile = null;
+    if (canDirLink) {
+      const outsideDir = join(base, 'outside-dir');
+      mkdirSync(outsideDir, { recursive: true });
+      writeFileSync(join(outsideDir, '01-linked-dir.html'), '<html><head><title>Linked Dir</title></head></html>');
+      const linkSession = join(repo, '.answer-me-with-html', '2026-12-20-linked-dir');
+      makeTestDirLink(outsideDir, linkSession);
+      linkSessionFile = join(linkSession, '01-linked-dir.html');
+    }
+    if (canFileLink) {
+      const outsideHtml = join(base, 'outside.html');
+      writeFileSync(outsideHtml, '<html><head><title>Linked File</title></head></html>');
+      linkHtmlFile = join(session, '02-linked-file.html');
+      symlinkSync(outsideHtml, linkHtmlFile);
+    }
+
+    const listed = listManagedPages(env, config, 50, { workspaceRoot: repo, excludeGlobal: true });
+    assert.deepEqual(listed.map((p) => p.filePath), [resolve(realFile)]);
+
+    if (linkSessionFile) {
+      assert.equal(findPageById('2026-12-20-linked-dir/01-linked-dir', env, config, { workspaceRoot: repo }), null);
+      assert.ok(resolveExplicitPage({ page: linkSessionFile }, env, config, base, { workspaceRoot: repo }).error);
+    }
+    if (linkHtmlFile) {
+      assert.equal(findPageById('2026-12-20-setup/02-linked-file', env, config, { workspaceRoot: repo }), null);
+      assert.ok(resolveExplicitPage({ page: linkHtmlFile }, env, config, base, { workspaceRoot: repo }).error);
+    }
+  } finally {
+    cleanupHome(base);
   }
 });

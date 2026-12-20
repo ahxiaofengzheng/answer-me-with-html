@@ -5,9 +5,9 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, connect } from 'node:net';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, rmSync, statSync, chmodSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, rmSync, lstatSync, statSync, chmodSync, existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { basename, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { amHome } from './config.js';
 import { ensureHome, checkedTempHome } from './home.js';
 import { isDenied, renameOver } from './sys.js';
@@ -17,7 +17,6 @@ import {
   HEADERS,
   MAX_STATE_BYTES,
   pageToken,
-  pageLink,
   validFileName,
   tokenMatches,
   hostAllowed,
@@ -30,8 +29,11 @@ import {
   liveStreams,
 } from './serve-core.js';
 import {
+  normalizeForCompare,
+  samePath,
   normalizePageId,
   pageIdFromFile,
+  stateKeyForPage,
   readMcpState,
   writeMcpState,
   mergeState,
@@ -255,6 +257,24 @@ function isDirectPageFile(pagesDir, filePath, fileName) {
   return inside(pagesDir, filePath) && !relative(pagesDir, filePath).includes(sep) && basename(filePath) === fileName;
 }
 
+function validPathKind(targetPath, kind, { requireExist = false } = {}) {
+  const info = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!info) return !requireExist;
+  if (info.isSymbolicLink()) return false;
+  return kind === 'dir' ? info.isDirectory() : info.isFile();
+}
+
+function validBrokerTargetPaths({ pagesDir, filePath, workspaceRoot, requireExist = false }) {
+  if (!validPathKind(pagesDir, 'dir', { requireExist })) return false;
+  if (filePath && !validPathKind(filePath, 'file', { requireExist })) return false;
+  if (workspaceRoot && !validPathKind(workspaceRoot, 'dir', { requireExist })) return false;
+  const parentDir = dirname(pagesDir);
+  if (basename(parentDir) === '.answer-me-with-html' && !validPathKind(parentDir, 'dir', { requireExist })) {
+    return false;
+  }
+  return true;
+}
+
 function validateDeliverPayload(body) {
   if (typeof body.targetSessionId !== 'string' || !body.targetSessionId.trim()) return false;
   if (typeof body.messageId !== 'string' || !body.messageId.trim()) return false;
@@ -362,10 +382,11 @@ export async function startBroker({
   };
 
   const getWatcher = (pagesDir) => {
-    let live = watchers.get(pagesDir);
+    const key = normalizeForCompare(pagesDir);
+    let live = watchers.get(key);
     if (!live) {
       live = liveStreams(resolvedHome, pagesDir);
-      watchers.set(pagesDir, live);
+      watchers.set(key, live);
     }
     return live;
   };
@@ -422,6 +443,7 @@ export async function startBroker({
       || typeof msg.filePath !== 'string'
       || !msg.filePath.trim()
       || (msg.pagesDir !== undefined && typeof msg.pagesDir !== 'string')
+      || (msg.workspaceRoot !== undefined && msg.workspaceRoot !== null && typeof msg.workspaceRoot !== 'string')
     ) {
       sendIpcJson(socket, { type: 'error', id: msg.id ?? null, error: 'invalid_page' });
       return;
@@ -436,17 +458,44 @@ export async function startBroker({
       : (sessions.get(msg.sessionId)?.pagesDir ?? join(resolvedHome, 'pages'));
     const resolvedPagesDir = resolve(rawPagesDir);
     const resolvedFilePath = resolve(msg.filePath);
-    if (!isDirectPageFile(resolvedPagesDir, resolvedFilePath, fileName)) {
+    const workspaceRoot = (typeof msg.workspaceRoot === 'string' && msg.workspaceRoot.trim())
+      ? resolve(msg.workspaceRoot)
+      : null;
+    if (
+      !isDirectPageFile(resolvedPagesDir, resolvedFilePath, fileName)
+      || !validBrokerTargetPaths({
+        pagesDir: resolvedPagesDir,
+        filePath: resolvedFilePath,
+        workspaceRoot,
+        requireExist: false,
+      })
+    ) {
       sendIpcJson(socket, { type: 'error', id: msg.id ?? null, error: 'invalid_page' });
       return;
     }
-    const token = pageToken(secret, 'pages', fileName);
+
+    const isWorkspace = Boolean(workspaceRoot) || normalizedId.includes('/');
+    const isDefaultPagesDir = samePath(resolvedPagesDir, join(resolvedHome, 'pages'));
+    let tokenScope;
+    if (isDefaultPagesDir && !isWorkspace) {
+      tokenScope = 'pages';
+    } else {
+      const dirHash = createHash('sha256').update(normalizeForCompare(resolvedPagesDir)).digest('hex').slice(0, 12);
+      tokenScope = isWorkspace ? `pages:ws:${dirHash}` : `pages:${dirHash}`;
+    }
+
+    const token = pageToken(secret, tokenScope, fileName);
+    const stateKey = stateKeyForPage(normalizedId, resolvedFilePath, { workspace: isWorkspace });
     const originSession = msg.sessionId ? sessions.get(msg.sessionId) : null;
     pages.set(token, {
       pageId: normalizedId,
       fileName,
       filePath: resolvedFilePath,
       pagesDir: resolvedPagesDir,
+      workspaceRoot,
+      isWorkspace,
+      tokenScope,
+      stateKey,
       originSessionId: msg.sessionId ?? null,
       originLabel: originSession?.label ?? msg.sessionId ?? null,
     });
@@ -454,7 +503,7 @@ export async function startBroker({
       type: 'page_registered',
       id: msg.id,
       token,
-      url: pageLink({ port, secret }, 'pages', fileName),
+      url: `http://${HOST}:${port}/p/${token}/${encodeURIComponent(fileName)}`,
     });
   };
 
@@ -506,21 +555,42 @@ export async function startBroker({
     socket.on('close', cleanup);
   });
 
-  const handlePageRoute = async (req, res, token, file) => {
+  const verifiedPageRecord = (token, file) => {
+    const pageRecord = pages.get(token);
+    if (!pageRecord || pageRecord.fileName !== file) return null;
+    if (!tokenMatches(secret, pageRecord.tokenScope, file, token)) return null;
+    return pageRecord;
+  };
+
+  const resolveBrokerPage = async (pageRecord, file) => {
+    if (!validBrokerTargetPaths({
+      pagesDir: pageRecord.pagesDir,
+      workspaceRoot: pageRecord.workspaceRoot,
+      requireExist: true,
+    })) {
+      return null;
+    }
+    return resolvePage(resolvedHome, 'pages', file, pageRecord.pagesDir);
+  };
+
+  const handlePageRoute = async (req, res, token, file, pageRecord) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.setHeader('Allow', 'GET, HEAD');
       return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
     }
     const dest = req.headers['sec-fetch-dest'];
     if (dest !== undefined && dest !== 'document') return notFound(req, res);
-    const pageRecord = pages.get(token);
-    if (!pageRecord || pageRecord.fileName !== file) return notFound(req, res);
-    const real = await resolvePage(resolvedHome, 'pages', file, pageRecord.pagesDir);
+    const real = await resolveBrokerPage(pageRecord, file);
     if (!real) return notFound(req, res);
     const html = await readFile(real, 'utf8');
     const version = await pageVersionForFile(real);
     const pageId = normalizePageId(pageRecord.pageId);
-    const state = pageId ? restorableMcpState(readMcpState(pageId, stateEnv), version) : undefined;
+    const state = pageId
+      ? restorableMcpState(
+        readMcpState(pageId, stateEnv, { filePath: pageRecord.filePath, workspace: pageRecord.isWorkspace }),
+        version,
+      )
+      : undefined;
     const encoded = encodeURIComponent(file);
     const brokerDescriptor = {
       submit: `/m/${token}/${encoded}`,
@@ -539,15 +609,13 @@ export async function startBroker({
     return reply(req, res, 200, 'text/html; charset=utf-8', body);
   };
 
-  const handleLiveEventRoute = async (req, res, token, file) => {
+  const handleLiveEventRoute = async (req, res, pageRecord, file) => {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET');
       return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
     }
     if (!isOpaqueRequest(req)) return notFound(req, res);
-    const pageRecord = pages.get(token);
-    if (!pageRecord || pageRecord.fileName !== file) return notFound(req, res);
-    if (!(await resolvePage(resolvedHome, 'pages', file, pageRecord.pagesDir))) return notFound(req, res);
+    if (!(await resolveBrokerPage(pageRecord, file))) return notFound(req, res);
     sseClients.add(res);
     cancelIdle();
     res.on('close', () => {
@@ -577,11 +645,10 @@ export async function startBroker({
       res.setHeader('Allow', allow);
       return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
     }
-    if (!isOpaqueRequest(req) || !tokenMatches(secret, 'pages', file, token)) return notFound(req, res);
-    const pageRecord = pages.get(token);
-    if (!pageRecord || pageRecord.fileName !== file) return notFound(req, res);
+    const pageRecord = verifiedPageRecord(token, file);
+    if (!isOpaqueRequest(req) || !pageRecord) return notFound(req, res);
     const pageId = normalizePageId(pageRecord.pageId);
-    const real = pageId ? await resolvePage(resolvedHome, 'pages', file, pageRecord.pagesDir) : null;
+    const real = pageId ? await resolveBrokerPage(pageRecord, file) : null;
     const version = real ? await pageVersionForFile(real) : null;
     if (!real || version === null) return notFound(req, res);
     const patch = await readJsonBody(req, res, MAX_STATE_BYTES);
@@ -591,14 +658,15 @@ export async function startBroker({
       if (Object.hasOwn(patch, key)) part[key] = patch[key];
     }
     if (!Object.keys(part).length) return reply(req, res, 400, 'text/plain; charset=utf-8', 'Nothing to save\n');
-    const prev = readMcpState(pageId, stateEnv);
+    const stateOpts = { filePath: pageRecord.filePath, workspace: pageRecord.isWorkspace };
+    const prev = readMcpState(pageId, stateEnv, stateOpts);
     const base = prev && (prev.version === undefined || prev.version === version) ? prev : {};
     const next = { ...mergeState(base, part), version, file };
     if (Buffer.byteLength(JSON.stringify(next), 'utf8') > MAX_STATE_BYTES) {
       return reply(req, res, 413, 'text/plain; charset=utf-8', 'State too large\n');
     }
     try {
-      const saved = writeMcpState(pageId, next, stateEnv);
+      const saved = writeMcpState(pageId, next, stateEnv, stateOpts);
       if (saved?.error) return reply(req, res, 413, 'text/plain; charset=utf-8', `${saved.error}\n`);
     } catch {
       return reply(req, res, 500, 'text/plain; charset=utf-8', 'Cannot save the state\n');
@@ -607,30 +675,28 @@ export async function startBroker({
     return res.end();
   };
 
-  const handleTargetsRoute = (req, res, token) => {
+  const handleTargetsRoute = (req, res, pageRecord) => {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET');
       return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
     }
     if (!isOpaqueRequest(req)) return notFound(req, res);
-    const pageRecord = pages.get(token);
     return replyJson(
       req,
       res,
       200,
-      { originSessionId: pageRecord?.originSessionId ?? null, sessions: listActiveSessions() },
+      { originSessionId: pageRecord.originSessionId ?? null, sessions: listActiveSessions() },
       { 'Access-Control-Allow-Origin': 'null' },
     );
   };
 
-  const handleTargetEventsRoute = (req, res, token) => {
+  const handleTargetEventsRoute = (req, res, pageRecord) => {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET');
       return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
     }
     if (!isOpaqueRequest(req)) return notFound(req, res);
-    const pageRecord = pages.get(token);
-    const entry = { res, originSessionId: pageRecord?.originSessionId ?? null };
+    const entry = { res, originSessionId: pageRecord.originSessionId ?? null };
     sseClients.add(res);
     targetStreams.add(entry);
     cancelIdle();
@@ -658,7 +724,8 @@ export async function startBroker({
       res.setHeader('Allow', allow);
       return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
     }
-    if (!isOpaqueRequest(req) || !tokenMatches(secret, 'pages', file, token)) return notFound(req, res);
+    const pageRecord = verifiedPageRecord(token, file);
+    if (!isOpaqueRequest(req) || !pageRecord) return notFound(req, res);
     const body = await readJsonBody(req, res, MAX_MESSAGE_BYTES);
     if (!body) return;
     if (!validateDeliverPayload(body)) {
@@ -668,17 +735,16 @@ export async function startBroker({
     if (!targetSession || targetSession.socket.destroyed || !targetSession.socket.writable) {
       return replyJson(req, res, 409, { ok: false, error: 'session_offline', sessions: listActiveSessions() }, cors);
     }
-    const pageRecord = pages.get(token);
     const deliverPayload = {
       type: 'deliver',
       id: randomBytes(12).toString('base64url'),
-      pageId: pageRecord?.pageId ?? pageIdFromFile(file),
+      pageId: pageRecord.pageId ?? pageIdFromFile(file),
       fileName: file,
       messageId: body.messageId,
       kind: body.kind,
       panelId: body.panelId ?? null,
       markdown: body.kind === 'done' ? (typeof body.markdown === 'string' ? body.markdown : '') : body.markdown,
-      fromOrigin: Boolean(pageRecord && pageRecord.originSessionId === body.targetSessionId),
+      fromOrigin: Boolean(pageRecord.originSessionId === body.targetSessionId),
     };
     try {
       const ack = await deliverToSession(targetSession, deliverPayload);
@@ -731,11 +797,12 @@ export async function startBroker({
       const { prefix, token, file } = route;
       if (prefix === 'r') return await handleSaveStateRoute(req, res, token, file);
       if (prefix === 'm') return await handleMessageRoute(req, res, token, file);
-      if (!tokenMatches(secret, 'pages', file, token)) return notFound(req, res);
-      if (prefix === 'p') return await handlePageRoute(req, res, token, file);
-      if (prefix === 'e') return await handleLiveEventRoute(req, res, token, file);
-      if (prefix === 't') return handleTargetsRoute(req, res, token);
-      if (prefix === 'te') return handleTargetEventsRoute(req, res, token);
+      const pageRecord = verifiedPageRecord(token, file);
+      if (!pageRecord) return notFound(req, res);
+      if (prefix === 'p') return await handlePageRoute(req, res, token, file, pageRecord);
+      if (prefix === 'e') return await handleLiveEventRoute(req, res, pageRecord, file);
+      if (prefix === 't') return handleTargetsRoute(req, res, pageRecord);
+      if (prefix === 'te') return handleTargetEventsRoute(req, res, pageRecord);
       return notFound(req, res);
     } catch {
       if (!res.headersSent) return notFound(req, res);

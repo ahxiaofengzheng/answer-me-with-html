@@ -306,7 +306,7 @@ export function createBrokerClient({
     return run;
   };
 
-  const registerPage = async ({ pageId, filePath, pagesDir: pageDirOverride } = {}) => {
+  const registerPage = async ({ pageId, filePath, pagesDir: pageDirOverride, workspaceRoot } = {}) => {
     if (!socket || socket.destroyed || !brokerInfo) await connectSession();
     const activeSocket = socket;
     const activeBroker = brokerInfo;
@@ -327,6 +327,7 @@ export function createBrokerClient({
         pageId,
         filePath,
         pagesDir: pageDirOverride ? resolve(pageDirOverride) : resolvedPagesDir,
+        ...(workspaceRoot ? { workspaceRoot: resolve(workspaceRoot) } : {}),
       });
       if (!ok) {
         clearTimeout(timer);
@@ -334,10 +335,15 @@ export function createBrokerClient({
         rejectAck(new Error('broker_disconnected'));
       }
     });
-    const url = ack.url || pageLink(
-      { port: activeBroker.port, secret: activeBroker.secret, baseUrl: activeBroker.baseUrl },
-      'pages',
-      basename(String(filePath ?? '')),
+    const fileName = basename(String(filePath ?? ''));
+    const url = ack.url || (
+      ack.token
+        ? `${activeBroker.baseUrl ?? `http://127.0.0.1:${activeBroker.port}`}/p/${ack.token}/${encodeURIComponent(fileName)}`
+        : pageLink(
+          { port: activeBroker.port, secret: activeBroker.secret, baseUrl: activeBroker.baseUrl },
+          'pages',
+          fileName,
+        )
     );
     return { url, token: ack.token, sessionId, label };
   };

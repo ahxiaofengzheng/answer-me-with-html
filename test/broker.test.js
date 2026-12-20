@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer as createNetServer, connect, Socket } from 'node:net';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, relative } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   brokerPaths,
@@ -17,6 +18,7 @@ import {
   normalizeHarnessInfo,
   createBrokerClient,
 } from '../src/mcp-broker-client.js';
+import { stateKeyForPage } from '../src/mcp-state.js';
 import { SANDBOX, pageToken } from '../src/serve-core.js';
 
 const BIN_MCP = fileURLToPath(new URL('../bin/am-mcp.js', import.meta.url));
@@ -1410,5 +1412,341 @@ test('broker: duplicate labels get PID/sessionId suffixes, spoofed acks are igno
     await third.close();
     await broker.close();
     rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+function openRawSse(port, path) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = request(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: 'GET',
+        headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty' },
+      },
+      (res) => {
+        res.setEncoding('utf8');
+        let buffer = '';
+        const events = [];
+        const waiters = [];
+        const emit = (evt) => {
+          if (waiters.length) waiters.shift().resolve(evt);
+          else events.push(evt);
+        };
+        res.on('data', (chunk) => {
+          buffer += chunk;
+          let split;
+          while ((split = buffer.indexOf('\n\n')) !== -1) {
+            const raw = buffer.slice(0, split);
+            buffer = buffer.slice(split + 2);
+            const eventLine = raw.split('\n').find((l) => l.startsWith('event: '));
+            const dataLine = raw.split('\n').find((l) => l.startsWith('data: '));
+            if (eventLine || dataLine) {
+              emit({ event: eventLine?.slice(7) ?? null, data: dataLine?.slice(6) ?? null });
+            }
+          }
+        });
+        resolvePromise({
+          status: res.statusCode,
+          events,
+          nextEvent(timeoutMs = 2000) {
+            if (events.length) return Promise.resolve(events.shift());
+            return new Promise((r, rej) => {
+              const timer = setTimeout(() => rej(new Error('SSE event timeout')), timeoutMs);
+              waiters.push({
+                resolve: (evt) => {
+                  clearTimeout(timer);
+                  r(evt);
+                },
+              });
+            });
+          },
+          close() {
+            req.destroy();
+          },
+        });
+      },
+    );
+    req.on('error', rejectPromise);
+    req.end();
+  });
+}
+
+test('broker: workspace isolation separates tokens, SSE watchers, PUT/GET mcp-state, and message pageIds across repos', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'am-broker-ws-'));
+  const home = join(base, 'am-home');
+  const env = makeEnv(home);
+  const repoA = join(base, 'repo-a');
+  const repoB = join(base, 'repo-b');
+  const dirA = join(repoA, '.answer-me-with-html', '2026-12-20-setup');
+  const dirB = join(repoB, '.answer-me-with-html', '2026-12-20-setup');
+  mkdirSync(dirA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+
+  const fileName = '01-overview.html';
+  const fileA = join(dirA, fileName);
+  const fileB = join(dirB, fileName);
+  writeFileSync(fileA, '<!doctype html><html lang="en"><body><h1>Repo A Overview</h1></body></html>', 'utf8');
+  writeFileSync(fileB, '<!doctype html><html lang="en"><body><h1>Repo B Overview</h1></body></html>', 'utf8');
+
+  const scopedId = '2026-12-20-setup/01-overview';
+  const broker = await startBroker({ home, env, idleMs: 2000 });
+  const clientA = createBrokerClient({
+    home,
+    env,
+    cwd: repoA,
+    scriptPath: BIN_MCP,
+    clientInfo: { name: 'codex' },
+  });
+  const clientB = createBrokerClient({
+    home,
+    env,
+    cwd: repoB,
+    scriptPath: BIN_MCP,
+    clientInfo: { name: 'dsh' },
+  });
+
+  let sseA;
+  let sseB;
+  try {
+    await clientA.connect();
+    await clientB.connect();
+
+    const regA = await clientA.registerPage({ pageId: scopedId, filePath: fileA, pagesDir: dirA, workspaceRoot: repoA });
+    const regB = await clientB.registerPage({ pageId: scopedId, filePath: fileB, pagesDir: dirB, workspaceRoot: repoB });
+
+    assert.notEqual(regA.token, regB.token);
+    assert.notEqual(regA.url, regB.url);
+    assert.match(regA.url, new RegExp(`^http://127\\.0\\.0\\.1:${broker.port}/p/${regA.token}/${fileName}$`));
+    assert.match(regB.url, new RegExp(`^http://127\\.0\\.0\\.1:${broker.port}/p/${regB.token}/${fileName}$`));
+
+    // Forged unscoped 'pages' token and cross-file token requests must return 404 across all routes
+    const forgedPagesToken = pageToken(broker.secret, 'pages', fileName);
+    for (const [method, path, headers] of [
+      ['GET', `/p/${forgedPagesToken}/${fileName}`, { 'Sec-Fetch-Dest': 'document' }],
+      ['GET', `/e/${forgedPagesToken}/${fileName}`, { Origin: 'null', 'Sec-Fetch-Dest': 'empty' }],
+      ['PUT', `/r/${forgedPagesToken}/${fileName}`, { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' }],
+      ['POST', `/m/${forgedPagesToken}/${fileName}`, { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' }],
+      ['GET', `/t/${forgedPagesToken}/${fileName}`, { Origin: 'null', 'Sec-Fetch-Dest': 'empty' }],
+      ['GET', `/te/${forgedPagesToken}/${fileName}`, { Origin: 'null', 'Sec-Fetch-Dest': 'empty' }],
+      ['GET', `/p/${regA.token}/other.html`, { 'Sec-Fetch-Dest': 'document' }],
+      ['PUT', `/r/${regA.token}/other.html`, { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' }],
+      ['POST', `/m/${regA.token}/other.html`, { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' }],
+    ]) {
+      const badRes = await httpRequest({ port: broker.port, path, method, headers, body: method === 'GET' ? undefined : '{}' });
+      assert.equal(badRes.status, 404, `Expected 404 for ${method} ${path}`);
+    }
+
+    // Independent PUT /r/ and GET /p/ state isolation
+    const patchA = { reply: { comments: { intro: 'Only for Repo A' } } };
+    const patchB = { reply: { comments: { intro: 'Only for Repo B' } } };
+
+    const putA = await httpRequest({
+      port: broker.port,
+      path: `/r/${regA.token}/${fileName}`,
+      method: 'PUT',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify(patchA),
+    });
+    const putB = await httpRequest({
+      port: broker.port,
+      path: `/r/${regB.token}/${fileName}`,
+      method: 'PUT',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify(patchB),
+    });
+    assert.equal(putA.status, 204);
+    assert.equal(putB.status, 204);
+
+    const keyA = stateKeyForPage(scopedId, fileA, { workspace: true });
+    const keyB = stateKeyForPage(scopedId, fileB, { workspace: true });
+    assert.ok(existsSync(join(home, 'mcp-state', `${keyA}.json`)));
+    assert.ok(existsSync(join(home, 'mcp-state', `${keyB}.json`)));
+    assert.equal(existsSync(join(home, 'mcp-state', `${fileName}`)), false);
+
+    const pageA = await httpRequest({
+      port: broker.port,
+      path: `/p/${regA.token}/${fileName}`,
+      headers: { 'Sec-Fetch-Dest': 'document' },
+    });
+    const pageB = await httpRequest({
+      port: broker.port,
+      path: `/p/${regB.token}/${fileName}`,
+      headers: { 'Sec-Fetch-Dest': 'document' },
+    });
+    assert.equal(pageA.status, 200);
+    assert.equal(pageB.status, 200);
+    assert.ok(pageA.body.includes('Repo A Overview'));
+    assert.ok(pageB.body.includes('Repo B Overview'));
+    assert.deepEqual(JSON.parse(decodeHtmlAttr(pageA.body, 'data-am-state')), patchA);
+    assert.deepEqual(JSON.parse(decodeHtmlAttr(pageB.body, 'data-am-state')), patchB);
+
+    // Separate directory watchers on /e/ SSE
+    sseA = await openRawSse(broker.port, `/e/${regA.token}/${fileName}`);
+    sseB = await openRawSse(broker.port, `/e/${regB.token}/${fileName}`);
+    assert.equal(sseA.status, 200);
+    assert.equal(sseB.status, 200);
+
+    writeFileSync(fileA, '<!doctype html><html lang="en"><body><h1>Repo A Updated</h1></body></html>', 'utf8');
+    const changedA = await sseA.nextEvent(2000);
+    assert.equal(changedA.event, 'changed');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(sseB.events.length, 0, 'Repo B SSE watcher must stay quiet when Repo A changes');
+
+    // POST /m/ delivers scoped pageId to Repo B client cleanly
+    const waitB = clientB.waitForReply({ pageId: scopedId, timeoutMs: 2000 });
+    const postB = await httpRequest({
+      port: broker.port,
+      path: `/m/${regB.token}/${fileName}`,
+      method: 'POST',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetSessionId: clientB.sessionId,
+        messageId: 'ws-msg-b',
+        kind: 'panel',
+        panelId: 'overview',
+        markdown: '# Re: Overview\nFeedback for B',
+      }),
+    });
+    assert.equal(postB.status, 200);
+    const replyB = await waitB;
+    assert.equal(replyB.status, 'received');
+    assert.equal(replyB.items[0].pageId, scopedId);
+    assert.deepEqual(clientA.drainFeedback(), []);
+  } finally {
+    sseA?.close();
+    sseB?.close();
+    await clientA.close();
+    await clientB.close();
+    await broker.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+const canBrokerFileSymlink = (() => {
+  const probe = mkdtempSync(join(tmpdir(), 'am-broker-flink-'));
+  const target = join(probe, 't.html');
+  writeFileSync(target, '<html></html>');
+  try {
+    symlinkSync(target, join(probe, 'l.html'));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
+
+test('broker: custom pages_dir keeps flat state key and dir-scoped token, and direct IPC scoped pageId isolates without workspaceRoot', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'am-broker-custom-'));
+  const home = join(base, 'am-home');
+  const env = makeEnv(home);
+  const customDir = join(base, 'custom-pages');
+  const directScopedDir = join(base, 'direct-scoped');
+  mkdirSync(customDir, { recursive: true });
+  mkdirSync(directScopedDir, { recursive: true });
+
+  const customFile = join(customDir, 'demo-page.html');
+  writeFileSync(customFile, '<!doctype html><html><body>Custom</body></html>', 'utf8');
+  const directScopedFile = join(directScopedDir, '01-note.html');
+  writeFileSync(directScopedFile, '<!doctype html><html><body>Direct Scoped</body></html>', 'utf8');
+
+  const broker = await startBroker({ home, env, idleMs: 2000 });
+  const ipc = await connectIpcClient(broker.ipcPath);
+  try {
+    ipc.send({ type: 'register', sessionId: 'sess-custom', label: 'Custom', cwd: base, pid: 9101, pagesDir: customDir });
+    await ipc.nextMessage();
+
+    // Custom global pages_dir (flat pageId) uses pages:<dirHash> tokenScope and flat <pageId>.json state file
+    ipc.send({
+      type: 'register_page',
+      id: 'rp-custom',
+      sessionId: 'sess-custom',
+      pageId: 'demo-page',
+      filePath: customFile,
+      pagesDir: customDir,
+    });
+    const customAck = await ipc.nextMessage();
+    assert.equal(customAck.type, 'page_registered');
+    const normCustomDir = process.platform === 'win32' ? resolve(customDir).toLowerCase() : resolve(customDir);
+    const customHash = createHash('sha256').update(normCustomDir).digest('hex').slice(0, 12);
+    assert.equal(customAck.token, pageToken(broker.secret, `pages:${customHash}`, 'demo-page.html'));
+
+    const putCustom = await httpRequest({
+      port: broker.port,
+      path: `/r/${customAck.token}/demo-page.html`,
+      method: 'PUT',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reply: { comments: { a: 'custom-ok' } } }),
+    });
+    assert.equal(putCustom.status, 204);
+    assert.equal(existsSync(join(home, 'mcp-state', 'demo-page.json')), true);
+
+    // Direct IPC scoped pageId without workspaceRoot still isolates tokenScope (pages:ws:<hash>) and ws-... state
+    const scopedId = '2026-12-20-direct/01-note';
+    ipc.send({
+      type: 'register_page',
+      id: 'rp-direct-scoped',
+      sessionId: 'sess-custom',
+      pageId: scopedId,
+      filePath: directScopedFile,
+      pagesDir: directScopedDir,
+    });
+    const directAck = await ipc.nextMessage();
+    assert.equal(directAck.type, 'page_registered');
+    const normDirectDir = process.platform === 'win32' ? resolve(directScopedDir).toLowerCase() : resolve(directScopedDir);
+    const directHash = createHash('sha256').update(normDirectDir).digest('hex').slice(0, 12);
+    assert.equal(directAck.token, pageToken(broker.secret, `pages:ws:${directHash}`, '01-note.html'));
+
+    const putDirect = await httpRequest({
+      port: broker.port,
+      path: `/r/${directAck.token}/01-note.html`,
+      method: 'PUT',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reply: { comments: { b: 'direct-ok' } } }),
+    });
+    assert.equal(putDirect.status, 204);
+    const directStateKey = stateKeyForPage(scopedId, directScopedFile, { workspace: true });
+    assert.equal(existsSync(join(home, 'mcp-state', `${directStateKey}.json`)), true);
+  } finally {
+    await ipc.close();
+    await broker.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('broker: rejects symlinked page files on register_page', {
+  skip: canBrokerFileSymlink ? false : 'cannot create file symlinks in this environment',
+}, async () => {
+  const base = mkdtempSync(join(tmpdir(), 'am-broker-sym-'));
+  const home = join(base, 'am-home');
+  const env = makeEnv(home);
+  const customDir = join(base, 'custom-pages');
+  mkdirSync(customDir, { recursive: true });
+  const linkTarget = join(base, 'outside-link.html');
+  const linkPath = join(customDir, 'linked.html');
+  writeFileSync(linkTarget, '<html></html>');
+  symlinkSync(linkTarget, linkPath);
+
+  const broker = await startBroker({ home, env, idleMs: 2000 });
+  const ipc = await connectIpcClient(broker.ipcPath);
+  try {
+    ipc.send({ type: 'register', sessionId: 'sess-sym', label: 'Sym', cwd: base, pid: 9201, pagesDir: customDir });
+    await ipc.nextMessage();
+    ipc.send({
+      type: 'register_page',
+      id: 'rp-symlink',
+      sessionId: 'sess-sym',
+      pageId: 'linked',
+      filePath: linkPath,
+      pagesDir: customDir,
+    });
+    const symErr = await ipc.nextMessage();
+    assert.deepEqual(symErr, { type: 'error', id: 'rp-symlink', error: 'invalid_page' });
+  } finally {
+    await ipc.close();
+    await broker.close();
+    rmSync(base, { recursive: true, force: true });
   }
 });
