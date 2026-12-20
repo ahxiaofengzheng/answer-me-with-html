@@ -18,7 +18,15 @@ export function ensureHome(home) {
 
 // The private folder in the system temporary folder where a default-location page goes when the data directory is not writable
 // (a host sandbox that allows writes only in the workspace and the temporary folder). One folder for each user: Linux /tmp is shared.
-export const tempHome = () => join(tmpdir(), process.getuid ? `answer-me-with-html-${process.getuid()}` : 'answer-me-with-html');
+const envTmpDir = (env) => {
+  if (!env || env === process.env) return tmpdir();
+  const raw = process.platform === 'win32'
+    ? (env.TEMP || env.TMP)
+    : (env.TMPDIR || env.TMP || env.TEMP);
+  return raw || tmpdir();
+};
+
+export const tempHome = (env = process.env) => join(envTmpDir(env), process.getuid ? `answer-me-with-html-${process.getuid()}` : 'answer-me-with-html');
 
 export class UnsafeTempHome extends Error {
   constructor(dir) {
@@ -31,8 +39,8 @@ export class UnsafeTempHome extends Error {
 // The temporary folder, ready to write into. create: make it (0700) when it is missing; without it a missing folder gives null.
 // A folder that exists must be a real directory owned by this user that nobody else can enter: another user could have made the
 // folder first, or a link to somewhere else. It is refused (UnsafeTempHome), never repaired. Windows has a temporary folder for each user.
-export function checkedTempHome({ create = false } = {}) {
-  const dir = tempHome();
+export function checkedTempHome({ create = false, env = process.env } = {}) {
+  const dir = tempHome(env);
   if (create) {
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });

@@ -457,7 +457,7 @@ test('mcp-state helpers: pageId normalization, page lookup, state read/write/mer
     mkdirSync(pages, { recursive: true });
     const pageFile = join(pages, 'alpha.html');
     writeFileSync(pageFile, '<!doctype html><html><head><title>Alpha Title</title></head><body>Hi</body></html>');
-    const env = { ...process.env, AM_HOME: home };
+    const env = makeIsolatedEnv(home);
     const config = { values: {} };
 
     assert.ok(managedPageFolders(env, config).includes(pages));
@@ -933,6 +933,120 @@ test('real broker integration: am_render registers live URL, POST wakes am_wait_
     const drained = await pair.client.callTool({ name: 'am_get_feedback', arguments: { page_id: pageId } });
     assert.equal(drained.structuredContent.count, 1);
     assert.equal(drained.content[0].text, '# Re: Architecture Decision\n\nQueued item.');
+  } finally {
+    await pair.close();
+    await waitForBrokerCleanup(home);
+    cleanupHome(home);
+  }
+});
+
+function httpReq(url, { method = 'GET', body, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const data = body === undefined ? undefined : JSON.stringify(body);
+    const req = request({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: `${parsed.pathname}${parsed.search}`,
+      method,
+      headers: {
+        ...(data !== undefined ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') });
+      });
+    });
+    req.on('error', reject);
+    if (data !== undefined) req.write(data);
+    req.end();
+  });
+}
+
+function decodeStateAttr(html) {
+  const m = html.match(/data-am-state="([^"]*)"/);
+  if (!m) return null;
+  return JSON.parse(
+    m[1]
+      .replaceAll('&quot;', '"')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&amp;', '&'),
+  );
+}
+
+test('mcp-state preservation: am_app_save_state without version and am_render patch both restore in Broker GET /p/', async () => {
+  const home = makeHome();
+  const env = makeIsolatedEnv(home, { CI: '', AM_NO_OPEN: '1' });
+  const pair = await connectPair({
+    home,
+    uiCap: false,
+    env,
+    useRealBroker: true,
+  });
+  try {
+    const rendered = await pair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+    const { pageId, brokerUrl } = rendered.structuredContent;
+    const stateUrl = brokerUrl.replace('/p/', '/r/');
+
+    const savedPayload = {
+      reply: {
+        comments: { 'option-a': 'Keep rollback plan' },
+        asks: { 'Pick one:': { touched: true, picked: ['Ship cleanly'] } },
+      },
+      remark: [{ key: 'rk-1', kind: 'question', note: 'Verify timeout' }],
+      sent: { comments: { 'option-a': 'Keep rollback plan' }, asks: {}, remarks: {} },
+    };
+
+    // 1. am_app_save_state writes without version; Broker GET /p/ still restores it.
+    const appSave = await pair.client.callTool({
+      name: 'am_app_save_state',
+      arguments: { pageId, patch: savedPayload },
+    });
+    assert.equal(appSave.isError, undefined);
+    const page1 = await httpReq(brokerUrl, { headers: { 'Sec-Fetch-Dest': 'document' } });
+    assert.equal(page1.status, 200);
+    assert.deepEqual(decodeStateAttr(page1.text), savedPayload);
+
+    // 2. Broker PUT /r/ merges into versionless state and stamps version; patch refreshes version so GET /p/ preserves it.
+    const mergedRemark = [...savedPayload.remark, { key: 'rk-2', kind: 'concern', note: 'Added in browser' }];
+    const putRes = await httpReq(stateUrl, {
+      method: 'PUT',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty' },
+      body: { remark: mergedRemark },
+    });
+    assert.equal(putRes.status, 204);
+
+    const diskBeforePatch = readMcpState(pageId, env);
+    assert.equal(typeof diskBeforePatch.version, 'string');
+
+    const patched = await pair.client.callTool({
+      name: 'am_render',
+      arguments: { page_id: pageId, panel: 'Option A', content: 'Updated trade-offs after review.' },
+    });
+    assert.equal(patched.isError, undefined);
+
+    const diskAfterPatch = readMcpState(pageId, env);
+    assert.equal(typeof diskAfterPatch.version, 'string');
+    assert.equal(patched.structuredContent.state.version, diskAfterPatch.version);
+
+    const page2 = await httpReq(brokerUrl, { headers: { 'Sec-Fetch-Dest': 'document' } });
+    assert.equal(page2.status, 200);
+    assert.deepEqual(decodeStateAttr(page2.text), {
+      reply: savedPayload.reply,
+      remark: mergedRemark,
+      sent: savedPayload.sent,
+    });
+
+    // 3. Explicit mismatched version is still discarded by GET /p/.
+    writeMcpState(pageId, { ...savedPayload, version: '0:0:0' }, env);
+    const page3 = await httpReq(brokerUrl, { headers: { 'Sec-Fetch-Dest': 'document' } });
+    assert.equal(page3.status, 200);
+    assert.equal(decodeStateAttr(page3.text), null);
   } finally {
     await pair.close();
     await waitForBrokerCleanup(home);

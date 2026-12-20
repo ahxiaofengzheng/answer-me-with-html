@@ -663,3 +663,362 @@ test('broker integration: data-am-broker, /t/, /te/ SSE, exclusive /m/ delivery,
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('reply runtime: Done/batch error timers stay separated without duplicate summary text, and target switch mid-flight resets Done', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { composeRuntime } = await import('../src/runtime/compose.js');
+  assert.doesNotThrow(() => new Function(RUNTIME_JS));
+
+  const readRuntime = (file) => readFileSync(new URL(`../src/runtime/${file}`, import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
+  const runtimeCode = composeRuntime(readRuntime);
+
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: (...xs) => xs.forEach((x) => set.add(x)),
+      remove: (...xs) => xs.forEach((x) => set.delete(x)),
+      contains: (x) => set.has(x),
+      toggle: (x, force) => {
+        const next = force === undefined ? !set.has(x) : Boolean(force);
+        if (next) set.add(x);
+        else set.delete(x);
+        return next;
+      },
+    };
+  };
+
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      className: '',
+      id: '',
+      value: '',
+      checked: false,
+      hidden: false,
+      disabled: false,
+      open: false,
+      _text: '',
+      get textContent() {
+        return el._text !== null
+          ? el._text
+          : el.childNodes.map((n) => (n.nodeType === 3 ? n.data : (n.textContent ?? ''))).join('');
+      },
+      set textContent(v) {
+        el._text = String(v ?? '');
+        el.children = [];
+        el.childNodes = [];
+        el.options = [];
+      },
+      innerHTML: '',
+      style: {},
+      dataset: {},
+      children: [],
+      childNodes: [],
+      parentElement: null,
+      options: [],
+      classList: makeClassList(),
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener() {},
+      async dispatch(type, event = {}) {
+        const ev = { target: el, preventDefault() {}, stopPropagation() {}, ...event };
+        for (const fn of listeners.get(type) ?? []) await fn(ev);
+      },
+      click() { return el.dispatch('click'); },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'id') el.id = String(v); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      hasAttribute(k) { return attrs.has(k); },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n || typeof n !== 'object') continue;
+          n.parentElement = el;
+          el.children.push(n);
+          el.childNodes.push(n);
+          if (el.tagName === 'SELECT' && n.tagName === 'OPTION') el.options.push(n);
+        }
+      },
+      prepend(...nodes) {
+        for (const n of nodes.reverse()) {
+          if (!n || typeof n !== 'object') continue;
+          n.parentElement = el;
+          el.children.unshift(n);
+          el.childNodes.unshift(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        el._text = nodes.length ? null : '';
+        el.children = [];
+        el.childNodes = [];
+        el.options = [];
+        el.append(...nodes);
+      },
+      remove() {},
+      focus() {},
+      select() {},
+      scrollIntoView() {},
+      closest() { return null; },
+      matches() { return false; },
+      contains() { return false; },
+      querySelector(sel) { return el.querySelectorAll(sel)[0] ?? null; },
+      querySelectorAll(sel) {
+        const hits = [];
+        const walk = (node) => {
+          for (const child of node.children ?? []) {
+            if (sel === 'strong' && child.tagName === 'STRONG') hits.push(child);
+            else if (sel === 'span' && child.tagName === 'SPAN') hits.push(child);
+            else if (sel === 'summary' && child.tagName === 'SUMMARY') hits.push(child);
+            else if (sel === 'textarea' && child.tagName === 'TEXTAREA') hits.push(child);
+            else if (sel === 'details' && child.tagName === 'DETAILS') hits.push(child);
+            else if (sel === '.am-reply-view' && child.className.includes('am-reply-view')) hits.push(child);
+            else if (sel === '.am-reply-actions' && child.className.includes('am-reply-actions')) hits.push(child);
+            else if (sel === '[data-act="send-all"]' && child.dataset.act === 'send-all') hits.push(child);
+            else if (sel === '[data-act="copy"]' && child.dataset.act === 'copy') hits.push(child);
+            else if (sel === '[data-act="close"]' && child.dataset.act === 'close') hits.push(child);
+            else if (sel === '.am-comment-btn' && child.className.includes('am-comment-btn')) hits.push(child);
+            else if (sel === '.am-comment-input' && child.className.includes('am-comment-input')) hits.push(child);
+            else if (sel === '.am-panel-head' && child.className.includes('am-panel-head')) hits.push(child);
+            else if (sel === 'h2' && child.tagName === 'H2') hits.push(child);
+            else if (sel === '.am-reply-bar' && child.className.includes('am-reply-bar')) hits.push(child);
+            else if (sel === '.am-reply-bar-count' && child.className.includes('am-reply-bar-count')) hits.push(child);
+            else if (sel === '.am-btn--done' && child.className.includes('am-btn--done')) hits.push(child);
+            else if (sel === '.am-btn--reply' && child.className.includes('am-btn--reply')) hits.push(child);
+            else if (sel === '.am-target-select' && child.className.includes('am-target-select')) hits.push(child);
+            else if (sel === '.am-panel' && child.className.includes('am-panel')) hits.push(child);
+            else if (sel === '.am-ask' && child.className.includes('am-ask')) hits.push(child);
+            else if (sel === 'input' && child.tagName === 'INPUT') hits.push(child);
+            walk(child);
+          }
+        };
+        walk(el);
+        return hits;
+      },
+      set innerHTML(val) {
+        el._html = val;
+        if (val.includes('am-reply-head')) {
+          const head = makeEl('div'); head.className = 'am-reply-head'; head.append(makeEl('strong'), makeEl('span'));
+          const view = makeEl('div'); view.className = 'am-reply-view';
+          const raw = makeEl('details'); raw.className = 'am-reply-raw'; raw.append(makeEl('summary'), makeEl('textarea'));
+          const actions = makeEl('div'); actions.className = 'am-reply-actions';
+          const s = makeEl('button'); s.dataset.act = 'send-all';
+          const c = makeEl('button'); c.dataset.act = 'copy';
+          const x = makeEl('button'); x.dataset.act = 'close';
+          actions.append(s, c, x);
+          el.replaceChildren();
+          el.append(head, view, raw, actions);
+        } else if (val.includes('<span>')) {
+          el.replaceChildren();
+          el.append(makeEl('span'));
+        }
+      },
+      get innerHTML() { return el._html ?? ''; },
+    };
+    return el;
+  };
+
+  const docListeners = new Map();
+  const body = makeEl('body');
+  body.dataset.amBroker = JSON.stringify({
+    submit: '/m/tok/p.html',
+    targets: '/t/tok/p.html',
+    targetEvents: '/te/tok/p.html',
+    originSessionId: 'sess-a',
+    originLabel: 'Session A',
+    pageId: 'p',
+  });
+  const replyBtn = makeEl('button');
+  replyBtn.dataset.am = 'reply';
+  replyBtn.dataset.ui = JSON.stringify(en.ui.reply);
+  const panel = makeEl('section');
+  panel.className = 'am-panel';
+  panel.id = 'panel-A';
+  const head = makeEl('div');
+  head.className = 'am-panel-head';
+  const h2 = makeEl('h2');
+  h2.textContent = 'Panel A';
+  head.append(h2);
+  panel.append(head);
+  body.append(replyBtn, panel);
+
+  const timers = [];
+  let nextTimerId = 1;
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    const t = timers.find((x) => x.id === id);
+    if (t) t.cleared = true;
+  };
+  const runNextTimer = (minMs = 1000) => {
+    const idx = timers.findIndex((t) => !t.cleared && t.ms >= minMs);
+    if (idx === -1) return false;
+    const [t] = timers.splice(idx, 1);
+    t.cleared = true;
+    t.fn();
+    return true;
+  };
+
+  const fetchQueue = [];
+  const fakeFetch = (url, opts) => {
+    if (url === '/t/tok/p.html') {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          originSessionId: 'sess-a',
+          sessions: [
+            { sessionId: 'sess-a', label: 'Session A' },
+            { sessionId: 'sess-b', label: 'Session B' },
+          ],
+        }),
+      });
+    }
+    const handler = fetchQueue.shift();
+    if (!handler) throw new Error(`Unexpected fetch ${url}`);
+    return handler(url, opts);
+  };
+
+  const doc = {
+    body,
+    title: 'Demo',
+    documentElement: {
+      dir: 'ltr',
+      dataset: {},
+      style: { setProperty() {}, removeProperty() {} },
+      classList: makeClassList(),
+      getAttribute: () => null,
+      setAttribute() {},
+      hasAttribute: () => false,
+      removeAttribute() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    createElement: makeEl,
+    createTextNode: (t) => ({ nodeType: 3, data: String(t) }),
+    getElementById: () => null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent() {},
+    querySelector(sel) {
+      if (sel === '[data-am="reply"]') return replyBtn;
+      if (sel === '.am-head h1') return null;
+      return body.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      if (sel === '.am-panel') return [panel];
+      if (sel === '.am-ask') return [];
+      return body.querySelectorAll(sel);
+    },
+  };
+  const win = {
+    location: { pathname: '/p/tok/p.html' },
+    localStorage: { getItem: () => null, setItem() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    getSelection: () => null,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  };
+  const run = new Function(
+    'window', 'document', 'location', 'localStorage', 'fetch', 'setTimeout', 'clearTimeout',
+    'requestAnimationFrame', 'cancelAnimationFrame', 'addEventListener', 'removeEventListener',
+    'queueMicrotask', 'EventSource', 'crypto',
+    runtimeCode,
+  );
+  run(
+    win, doc, win.location, win.localStorage, fakeFetch, fakeSetTimeout, fakeClearTimeout,
+    () => 0, () => {}, () => {}, () => {}, (fn) => fn(), undefined, { randomUUID: () => 'msg-test' },
+  );
+  await new Promise((r) => setImmediate(r));
+
+  const bar = body.querySelector('.am-reply-bar');
+  const summary = bar.querySelector('.am-reply-bar-count');
+  const doneBtn = bar.querySelector('.am-btn--done');
+  const barSend = bar.querySelector('.am-btn--reply');
+  const targetSelect = bar.querySelector('.am-target-select');
+  const commentInput = panel.querySelector('.am-comment-input');
+
+  // 1. Done failure shows error on doneBtn ONLY (never duplicated in summary).
+  fetchQueue.push(() => Promise.resolve({
+    ok: false,
+    status: 409,
+    json: async () => ({ ok: false, error: 'session_offline' }),
+  }));
+  await doneBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doneBtn.textContent, en.ui.reply.targetOffline);
+  assert.equal(doneBtn.classList.contains('is-error'), true);
+  assert.equal(summary.textContent, '');
+  assert.equal(summary.hidden, true);
+  assert.equal(runNextTimer(3000), true);
+  assert.equal(doneBtn.textContent, en.ui.reply.doneReading);
+  assert.equal(doneBtn.classList.contains('is-error'), false);
+
+  // 2. Batch error timer and Done error timer are completely independent.
+  commentInput.value = 'Draft note';
+  await commentInput.dispatch('input');
+  fetchQueue.push(() => Promise.resolve({
+    ok: false,
+    status: 504,
+    json: async () => ({ ok: false, error: 'ack_timeout' }),
+  }));
+  await barSend.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(summary.textContent, en.ui.reply.sendFailed);
+  assert.equal(barSend.textContent, en.ui.reply.sendFailed);
+
+  fetchQueue.push(() => Promise.resolve({
+    ok: false,
+    status: 409,
+    json: async () => ({ ok: false, error: 'session_offline' }),
+  }));
+  await doneBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(summary.textContent, en.ui.reply.sendFailed);
+  assert.equal(doneBtn.textContent, en.ui.reply.targetOffline);
+
+  // Firing batch timer first clears only batchError/barSend; doneBtn stays on targetOffline.
+  assert.equal(runNextTimer(3000), true);
+  assert.equal(barSend.textContent, en.ui.reply.sendAll);
+  assert.notEqual(summary.textContent, en.ui.reply.sendFailed);
+  assert.equal(doneBtn.textContent, en.ui.reply.targetOffline);
+
+  // Firing done timer clears only doneError/doneBtn.
+  assert.equal(runNextTimer(3000), true);
+  assert.equal(doneBtn.textContent, en.ui.reply.doneReading);
+  assert.equal(doneBtn.classList.contains('is-error'), false);
+
+  // 3. Target switch mid-flight during sendingDone resets Done button instead of marking Done ✓.
+  let resolveDone;
+  fetchQueue.push(() => new Promise((res) => { resolveDone = res; }));
+  const inflight = doneBtn.click();
+  assert.equal(doneBtn.textContent, en.ui.reply.sending);
+  targetSelect.value = 'sess-b';
+  await targetSelect.dispatch('change');
+  resolveDone({ ok: true, status: 200, json: async () => ({ ok: true, status: 'accepted' }) });
+  await inflight;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doneBtn.disabled, false);
+  assert.equal(doneBtn.textContent, en.ui.reply.doneReading);
+  assert.equal(doneBtn.classList.contains('is-done'), false);
+
+  // 4. Rejecting inflight Done after target switch also resets cleanly without sticking error onto new target.
+  let rejectDone;
+  fetchQueue.push(() => new Promise((_res, rej) => { rejectDone = rej; }));
+  const inflightErr = doneBtn.click();
+  targetSelect.value = 'sess-a';
+  await targetSelect.dispatch('change');
+  rejectDone(new Error('network_drop'));
+  await inflightErr;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(doneBtn.disabled, false);
+  assert.equal(doneBtn.textContent, en.ui.reply.doneReading);
+  assert.equal(doneBtn.classList.contains('is-error'), false);
+});

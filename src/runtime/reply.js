@@ -45,6 +45,7 @@ if (replyBtn) {
   let batchFailTimer = null;
   let sendingDone = false;
   let doneMarked = false;
+  let doneError = '';
   let doneFailTimer = null;
   let doneBtn = null;
 
@@ -652,6 +653,7 @@ if (replyBtn) {
 
   resetBatchError = () => {
     clearTimeout(batchFailTimer);
+    batchFailTimer = null;
     batchError = '';
     if (!sendingAll) {
       barSend.textContent = ui.sendAll;
@@ -662,6 +664,8 @@ if (replyBtn) {
   resetDone = () => {
     if (sendingDone) return;
     clearTimeout(doneFailTimer);
+    doneFailTimer = null;
+    doneError = '';
     doneMarked = false;
     if (doneBtn) {
       doneBtn.disabled = false;
@@ -673,36 +677,48 @@ if (replyBtn) {
   if (doneBtn) {
     doneBtn.addEventListener('click', async () => {
       if (!brokerDelivery || sendingDone || doneMarked) return;
+      const reqTarget = broker?.submit ? targetState.selectedId : null;
       clearTimeout(doneFailTimer);
-      batchError = '';
+      doneFailTimer = null;
+      doneError = '';
       sendingDone = true;
       doneBtn.disabled = true;
       doneBtn.textContent = ui.sending;
       doneBtn.classList.remove('is-error');
+      let shouldResetAfterSwitch = false;
       try {
         await deliverReply({ kind: 'done' });
-        doneMarked = true;
-        doneBtn.disabled = true;
-        doneBtn.textContent = ui.doneSent;
-        doneBtn.classList.add('is-done');
-        refreshBar();
+        if (!broker?.submit || targetState.selectedId === reqTarget) {
+          doneMarked = true;
+          doneBtn.disabled = true;
+          doneBtn.textContent = ui.doneSent;
+          doneBtn.classList.add('is-done');
+        } else {
+          shouldResetAfterSwitch = true;
+        }
       } catch (err) {
-        const errText = isOfflineError(err) ? ui.targetOffline : ui.sendFailed;
-        batchError = errText;
-        doneBtn.disabled = false;
-        doneBtn.textContent = errText;
-        doneBtn.classList.add('is-error');
-        refreshBar();
-        doneFailTimer = setTimeout(() => {
-          batchError = '';
-          if (!sendingDone && !doneMarked) {
-            doneBtn.textContent = ui.doneReading;
-            doneBtn.classList.remove('is-error');
-          }
-          refreshBar();
-        }, 3000);
+        if (!broker?.submit || targetState.selectedId === reqTarget) {
+          const errText = isOfflineError(err) ? ui.targetOffline : ui.sendFailed;
+          doneError = errText;
+          doneBtn.disabled = false;
+          doneBtn.textContent = errText;
+          doneBtn.classList.add('is-error');
+          doneFailTimer = setTimeout(() => {
+            doneFailTimer = null;
+            doneError = '';
+            if (!sendingDone && !doneMarked) {
+              doneBtn.textContent = ui.doneReading;
+              doneBtn.classList.remove('is-error');
+            }
+            refreshBar();
+          }, 3000);
+        } else {
+          shouldResetAfterSwitch = true;
+        }
       } finally {
         sendingDone = false;
+        if (shouldResetAfterSwitch) resetDone();
+        refreshBar();
       }
     });
   }
@@ -712,6 +728,7 @@ if (replyBtn) {
     const { pending, text: msg } = composePending();
     if (!pending.hasPending) return;
     clearTimeout(batchFailTimer);
+    batchFailTimer = null;
     batchError = '';
     sendingAll = true;
     btn.textContent = ui.sending;
@@ -730,6 +747,7 @@ if (replyBtn) {
       batchError = errText;
       btn.textContent = errText;
       batchFailTimer = setTimeout(() => {
+        batchFailTimer = null;
         batchError = '';
         barSend.textContent = ui.sendAll;
         sendAll.textContent = ui.sendAll;

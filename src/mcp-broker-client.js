@@ -63,7 +63,11 @@ function attachLineReader(socket, onMessage) {
         continue;
       }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        onMessage(parsed);
+        try {
+          Promise.resolve(onMessage(parsed)).catch(() => {});
+        } catch {
+          // Keep the broker client alive if a message handler throws synchronously.
+        }
       }
     }
   });
@@ -81,6 +85,7 @@ export function createBrokerClient({
   const stateEnv = { ...env, AM_HOME: resolvedHome };
   const resolvedCwd = resolve(cwd || process.cwd());
   const resolvedPagesDir = pagesDir ? resolve(pagesDir) : join(resolvedHome, 'pages');
+  const resolvedScriptPath = resolve(scriptPath || DEFAULT_SCRIPT_PATH);
   const sessionId = randomBytes(16).toString('hex');
   const harnessInfo = normalizeHarnessInfo(clientInfo, resolvedCwd);
   const { label } = harnessInfo;
@@ -192,7 +197,7 @@ export function createBrokerClient({
     let run;
     run = (async () => {
       try {
-        const ensured = await ensureBroker({ home: resolvedHome, env: stateEnv, scriptPath });
+        const ensured = await ensureBroker({ home: resolvedHome, env: stateEnv, scriptPath: resolvedScriptPath });
         if (epoch !== connectEpoch) throw new Error('broker_closed');
 
         const reg = await new Promise((resolveReg, rejectReg) => {

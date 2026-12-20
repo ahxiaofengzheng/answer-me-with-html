@@ -242,10 +242,14 @@ export function upsertTomlMcpServer(tomlText, serverName, entry) {
   return `${parts.join(`${eol}${eol}`)}${eol}`;
 }
 
+function stripBom(text) {
+  return text.startsWith('\uFEFF') ? text.slice(1) : text;
+}
+
 function readJsonIfExists(filePath) {
   if (!existsSync(filePath)) return null;
   try {
-    return JSON.parse(readFileSync(filePath, 'utf8'));
+    return JSON.parse(stripBom(readFileSync(filePath, 'utf8')));
   } catch {
     return null;
   }
@@ -254,7 +258,12 @@ function readJsonIfExists(filePath) {
 function upsertJsonMcpServer(filePath, entry, { dryRun = false } = {}) {
   let root = {};
   if (existsSync(filePath)) {
-    root = JSON.parse(readFileSync(filePath, 'utf8'));
+    const raw = stripBom(readFileSync(filePath, 'utf8'));
+    try {
+      root = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Invalid JSON in ${filePath}: ${err.message}`, { cause: err });
+    }
     if (!root || typeof root !== 'object' || Array.isArray(root)) {
       throw new Error(`Expected JSON object in ${filePath}`);
     }
@@ -287,7 +296,8 @@ function detectClaudePluginActive(claudeConfigDir) {
   const pluginMap = installed?.plugins && typeof installed.plugins === 'object' ? installed.plugins : installed;
   if (pluginMap && typeof pluginMap === 'object') {
     for (const [key, val] of Object.entries(pluginMap)) {
-      if (!keyRe.test(key) || disabled.has(key)) continue;
+      if (!keyRe.test(key)) continue;
+      if (disabled.has(key) || disabled.has(key.split('@')[0])) continue;
       if (Array.isArray(val) ? val.length > 0 : Boolean(val)) return true;
     }
   }

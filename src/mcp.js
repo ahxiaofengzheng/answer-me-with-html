@@ -16,6 +16,7 @@ import { amHome, pagesDir } from './config.js';
 import { loadMath } from './math-load.js';
 import { readPage, readPageTitle } from './page.js';
 import { createBrokerClient } from './mcp-broker-client.js';
+import { pageVersionForFile } from './serve-core.js';
 import {
   loadConfig,
   draftTitle,
@@ -364,7 +365,15 @@ export function createMcpServer({
         const savedCap = captureCli(({ fail }) => savePage(patched.result.html, target.filePath, { inPlace: true, pages }, { fail, env: activeEnv }));
         if (!savedCap.val) return errorResult(savedCap.err.join('\n') || 'Failed to save patched page.');
         const pageId = pageIdFromFile(savedCap.val.file);
-        const state = readMcpState(pageId, activeEnv);
+        let state = readMcpState(pageId, activeEnv);
+        if (Object.keys(state).length > 0) {
+          const version = await pageVersionForFile(savedCap.val.file);
+          if (version !== null) {
+            const refreshed = { ...state, version, file: basename(savedCap.val.file) };
+            const written = writeMcpState(pageId, refreshed, activeEnv);
+            if (!written?.error) state = refreshed;
+          }
+        }
         const title = readPageTitle(patched.result.html) || patched.result.meta.title || pageId;
         const brokerMeta = await registerAndMaybeOpen({
           pageId,

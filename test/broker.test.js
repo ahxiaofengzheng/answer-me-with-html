@@ -1,14 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { createServer as createNetServer, connect, Socket } from 'node:net';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   brokerPaths,
+  writableBrokerPaths,
   startBroker,
   ensureBroker,
 } from '../src/mcp-broker.js';
@@ -1183,6 +1184,231 @@ test('broker-client: disconnect immediately after registered rejects connect() c
     for (const s of sockets) s.destroy();
     await new Promise((resolve) => fakeBroker.close(resolve));
     if (process.platform !== 'win32') rmSync(paths.ipcPath, { force: true });
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker: detached broker spawned from temp cwd with relative scriptPath does not lock caller cwd', async () => {
+  const fx = makeFixture('am-broker-cwd-');
+  const workDir = mkdtempSync(join(tmpdir(), 'am-broker-caller-cwd-'));
+  const relScript = relative(workDir, BIN_MCP);
+  const brokerModuleUrl = new URL('../src/mcp-broker.js', import.meta.url).href;
+  const env = { ...fx.env, AM_BROKER_IDLE_MS: '500' };
+  const paths = brokerPaths(fx.home, env);
+  let probeClient;
+
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { ensureBroker } from ${JSON.stringify(brokerModuleUrl)}; const res = await ensureBroker({ home: ${JSON.stringify(fx.home)}, env: process.env, scriptPath: ${JSON.stringify(relScript)} }); console.log(JSON.stringify(res));`,
+      ],
+      { cwd: workDir, env, encoding: 'utf8' },
+    );
+    const live = JSON.parse(out.trim().split('\n').pop());
+    assert.ok(Number.isInteger(live.port) && live.port > 0);
+    assert.equal(live.ipcPath, paths.ipcPath);
+
+    // Delete caller workDir while the detached broker is still alive.
+    rmSync(workDir, { recursive: true, force: true });
+    assert.equal(existsSync(workDir), false, 'Detached broker must not hold caller cwd handle');
+
+    probeClient = await connectIpcClient(live.ipcPath);
+    probeClient.send({ type: 'hello' });
+    const helloOk = await probeClient.nextMessage();
+    assert.equal(helloOk.type, 'hello_ok');
+    assert.equal(helloOk.port, live.port);
+    await probeClient.close();
+    probeClient = null;
+
+    await waitFor(() => !existsSync(paths.infoFile), 3000);
+  } finally {
+    await probeClient?.close();
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker: malformed register and register_page IPC payloads do not crash broker', async () => {
+  const fx = makeFixture('am-broker-invalid-ipc-');
+  const broker = await startBroker({ home: fx.home, env: fx.env, idleMs: 2000 });
+  const bad = await connectIpcClient(broker.ipcPath);
+  const good = await connectIpcClient(broker.ipcPath);
+
+  try {
+    bad.send({ type: 'register', sessionId: 'sess-bad', label: 123, pid: 'nope', pagesDir: { bad: true } });
+    const regBad = await bad.nextMessage();
+    assert.equal(regBad.type, 'registered');
+    assert.equal(regBad.sessionId, 'sess-bad');
+
+    for (const [id, payload] of [
+      ['bad-null-file', { sessionId: 'sess-bad', pageId: 'demo', filePath: null }],
+      ['bad-num-file', { sessionId: 'sess-bad', pageId: 'demo', filePath: 42 }],
+      ['bad-blank-file', { sessionId: 'sess-bad', pageId: 'demo', filePath: '   ' }],
+      ['bad-null-dir', { sessionId: 'sess-bad', pageId: 'demo', filePath: fx.filePath, pagesDir: null }],
+      ['bad-obj-dir', { sessionId: 'sess-bad', pageId: 'demo', filePath: fx.filePath, pagesDir: {} }],
+    ]) {
+      bad.send({ type: 'register_page', id, ...payload });
+      const errMsg = await bad.nextMessage();
+      assert.deepEqual(errMsg, { type: 'error', id, error: 'invalid_page' });
+    }
+
+    bad.send({ type: 'register_page', sessionId: 'sess-bad', pageId: 'demo', filePath: 99 });
+    const noIdErr = await bad.nextMessage();
+    assert.deepEqual(noIdErr, { type: 'error', id: null, error: 'invalid_page' });
+
+    good.send({ type: 'register', sessionId: 'sess-good', label: 'Good', pid: 7001, pagesDir: fx.pagesDir });
+    const regGood = await good.nextMessage();
+    assert.equal(regGood.type, 'registered');
+    good.send({ type: 'register_page', id: 'rp-ok', sessionId: 'sess-good', pageId: fx.pageId, filePath: fx.filePath, pagesDir: fx.pagesDir });
+    const pageOk = await good.nextMessage();
+    assert.equal(pageOk.type, 'page_registered');
+    assert.equal(pageOk.id, 'rp-ok');
+  } finally {
+    await bad.close();
+    await good.close();
+    await broker.close();
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker: POSIX long socket paths use distinct broker-<homeId>.sock and writableBrokerPaths falls back on EACCES/EPERM/EROFS', () => {
+  const longA = join(tmpdir(), 'a'.repeat(110));
+  const longB = join(tmpdir(), 'b'.repeat(110));
+  const pathsA = brokerPaths(longA, {}, { platform: 'linux' });
+  const pathsB = brokerPaths(longB, {}, { platform: 'linux' });
+  assert.match(basename(pathsA.ipcPath), /^broker-[0-9a-f]{16}\.sock$/);
+  assert.match(basename(pathsB.ipcPath), /^broker-[0-9a-f]{16}\.sock$/);
+  assert.notEqual(pathsA.ipcPath, pathsB.ipcPath);
+
+  const fx = makeFixture('am-broker-perm-');
+  const fakeTemp = join(fx.home, 'temp-fallback');
+  try {
+    for (const code of ['EACCES', 'EPERM', 'EROFS']) {
+      let calls = 0;
+      const resolved = writableBrokerPaths(fx.home, fx.env, {
+        platform: 'linux',
+        tempHome: () => fakeTemp,
+        mkdir: (dir) => {
+          calls += 1;
+          if (calls === 1) {
+            const err = new Error(`denied ${dir}`);
+            err.code = code;
+            throw err;
+          }
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+        },
+      });
+      assert.equal(resolved.fallback, true);
+      assert.ok(resolved.runtimeDir.startsWith(fakeTemp));
+      assert.match(basename(resolved.runtimeDir), /^broker-[0-9a-f]{16}$/);
+    }
+
+    assert.throws(() => writableBrokerPaths(fx.home, fx.env, {
+      mkdir: () => {
+        const err = new Error('disk full');
+        err.code = 'ENOSPC';
+        throw err;
+      },
+    }), { code: 'ENOSPC' });
+  } finally {
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker: duplicate labels get PID/sessionId suffixes, spoofed acks are ignored, empty idle env defaults to 10000, and broker_closed returns 503', async () => {
+  const fx = makeFixture('am-broker-hardening-');
+  const paths = brokerPaths(fx.home, fx.env);
+
+  // Empty/whitespace AM_BROKER_IDLE_MS must default to 10000ms (not 0ms).
+  const idleBroker = await startBroker({ home: fx.home, env: { ...fx.env, AM_BROKER_IDLE_MS: '   ' } });
+  try {
+    await new Promise((r) => setTimeout(r, 250));
+    assert.ok(existsSync(paths.infoFile), 'Broker with blank AM_BROKER_IDLE_MS must stay alive past 250ms');
+  } finally {
+    await idleBroker.close();
+  }
+
+  const broker = await startBroker({ home: fx.home, env: fx.env, idleMs: 2000 });
+  const owner = await connectIpcClient(broker.ipcPath);
+  const attacker = await connectIpcClient(broker.ipcPath);
+  const third = await connectIpcClient(broker.ipcPath);
+  let sse;
+
+  try {
+    owner.send({ type: 'register', sessionId: 'abcdef111111', label: 'Codex · repo', pid: 8101, pagesDir: fx.pagesDir });
+    await owner.nextMessage();
+    attacker.send({ type: 'register', sessionId: 'fedcba222222', label: 'Codex · repo', pid: 8202, pagesDir: fx.pagesDir });
+    await attacker.nextMessage();
+    third.send({ type: 'register', sessionId: '123456abcdef', label: 'Codex · repo', pid: null, pagesDir: fx.pagesDir });
+    await third.nextMessage();
+
+    owner.send({ type: 'register_page', id: 'rp-dup', sessionId: 'abcdef111111', pageId: fx.pageId, filePath: fx.filePath, pagesDir: fx.pagesDir });
+    const { token } = await owner.nextMessage();
+
+    const targetsRes = await httpRequest({
+      port: broker.port,
+      path: `/t/${token}/${fx.fileName}`,
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty' },
+    });
+    assert.equal(targetsRes.status, 200);
+    const byId = Object.fromEntries(JSON.parse(targetsRes.body).sessions.map((s) => [s.sessionId, s.label]));
+    assert.deepEqual(byId, {
+      abcdef111111: 'Codex · repo (8101)',
+      fedcba222222: 'Codex · repo (8202)',
+      '123456abcdef': 'Codex · repo (123456)',
+    });
+
+    sse = await openSse(broker.port, `/te/${token}/${fx.fileName}`);
+    const sseEvt = await sse.nextEvent();
+    const sseById = Object.fromEntries(sseEvt.data.sessions.map((s) => [s.sessionId, s.label]));
+    assert.deepEqual(sseById, byId);
+    sse.close();
+    sse = null;
+
+    // Spoofed ack from attacker must be ignored; real ack from owner succeeds.
+    const postPromise = httpRequest({
+      port: broker.port,
+      path: `/m/${token}/${fx.fileName}`,
+      method: 'POST',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetSessionId: 'abcdef111111', messageId: 'spoof-1', kind: 'panel', panelId: 'a', markdown: 'hi' }),
+    });
+    const delivered = await owner.nextMessage();
+    assert.equal(delivered.type, 'deliver');
+    attacker.send({ type: 'ack', id: delivered.id, ok: true, status: 'spoofed' });
+    await new Promise((r) => setTimeout(r, 40));
+    owner.send({ type: 'ack', id: delivered.id, ok: true, status: 'owner_ok' });
+    const postRes = await postPromise;
+    assert.equal(postRes.status, 200);
+    assert.equal(JSON.parse(postRes.body).status, 'owner_ok');
+
+    // Closing the broker while a POST /m/ awaits ack yields HTTP 503 broker_closed.
+    const inflightPost = httpRequest({
+      port: broker.port,
+      path: `/m/${token}/${fx.fileName}`,
+      method: 'POST',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetSessionId: 'abcdef111111', messageId: 'close-1', kind: 'batch', markdown: 'bye' }),
+    });
+    const delivered2 = await owner.nextMessage();
+    assert.equal(delivered2.type, 'deliver');
+    const closeDone = broker.close();
+    const closedRes = await inflightPost;
+    await closeDone;
+    assert.equal(closedRes.status, 503);
+    const closedBody = JSON.parse(closedRes.body);
+    assert.equal(closedBody.ok, false);
+    assert.equal(closedBody.error, 'broker_closed');
+    assert.ok(Array.isArray(closedBody.sessions));
+  } finally {
+    sse?.close();
+    await owner.close();
+    await attacker.close();
+    await third.close();
+    await broker.close();
     rmSync(fx.home, { recursive: true, force: true });
   }
 });

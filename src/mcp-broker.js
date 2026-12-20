@@ -10,7 +10,7 @@ import { readFile } from 'node:fs/promises';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { amHome } from './config.js';
 import { ensureHome, checkedTempHome } from './home.js';
-import { renameOver } from './sys.js';
+import { isDenied, renameOver } from './sys.js';
 import { inside } from './page-io.js';
 import {
   HOST,
@@ -48,22 +48,48 @@ const POSIX_SOCK_MAX_BYTES = 96;
 const MESSAGE_KINDS = new Set(['panel', 'batch', 'done']);
 const MCP_STATE_KEYS = ['reply', 'remark', 'sent'];
 
-export function brokerPaths(home, env = process.env) {
+function homeBrokerId(resolvedHome) {
+  return createHash('sha256').update(resolvedHome).digest('hex').slice(0, 16);
+}
+
+function parseIdleMs(raw) {
+  if (raw === undefined || raw === null) return 10000;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return 10000;
+  return Number(trimmed);
+}
+
+export function brokerPaths(home, env = process.env, { runtimeDir, platform = process.platform } = {}) {
   const resolvedHome = resolve(home || amHome(env));
-  const runtimeDir = join(resolvedHome, 'broker');
-  const lockDir = join(runtimeDir, 'broker.lock');
-  const infoFile = join(runtimeDir, 'broker.json');
-  const homeId = createHash('sha256').update(resolvedHome).digest('hex').slice(0, 16);
+  const homeId = homeBrokerId(resolvedHome);
+  const resolvedRuntimeDir = runtimeDir ? resolve(runtimeDir) : join(resolvedHome, 'broker');
+  const lockDir = join(resolvedRuntimeDir, 'broker.lock');
+  const infoFile = join(resolvedRuntimeDir, 'broker.json');
   let ipcPath;
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     ipcPath = `\\\\.\\pipe\\am-mcp-broker-${homeId}`;
   } else {
-    const candidate = join(runtimeDir, 'broker.sock');
+    const candidate = join(resolvedRuntimeDir, 'broker.sock');
     ipcPath = Buffer.byteLength(candidate, 'utf8') > POSIX_SOCK_MAX_BYTES
-      ? join(checkedTempHome({ create: true }), 'broker.sock')
+      ? join(checkedTempHome({ create: true, env }), `broker-${homeId}.sock`)
       : candidate;
   }
-  return { runtimeDir, ipcPath, lockDir, infoFile };
+  return { runtimeDir: resolvedRuntimeDir, ipcPath, lockDir, infoFile };
+}
+
+export function writableBrokerPaths(home, env = process.env, { mkdir = mkdirSync, tempHome = checkedTempHome, platform = process.platform } = {}) {
+  const resolvedHome = resolve(home || amHome(env));
+  const primaryRuntimeDir = join(resolvedHome, 'broker');
+  try {
+    mkdir(primaryRuntimeDir, { recursive: true, mode: 0o700 });
+    return { ...brokerPaths(resolvedHome, env, { runtimeDir: primaryRuntimeDir, platform }), fallback: false };
+  } catch (err) {
+    if (!isDenied(err)) throw err;
+    const homeId = homeBrokerId(resolvedHome);
+    const fallbackRuntimeDir = join(tempHome({ create: true, env }), `broker-${homeId}`);
+    mkdir(fallbackRuntimeDir, { recursive: true, mode: 0o700 });
+    return { ...brokerPaths(resolvedHome, env, { runtimeDir: fallbackRuntimeDir, platform }), fallback: true };
+  }
 }
 
 function isPidAlive(pid) {
@@ -143,7 +169,8 @@ function parseRoute(url) {
 }
 
 function restorableMcpState(record, version) {
-  if (!record || version === null || record.version !== version) return undefined;
+  if (!record || version === null) return undefined;
+  if (record.version !== undefined && record.version !== version) return undefined;
   const state = {};
   for (const key of MCP_STATE_KEYS) {
     if (record[key] !== undefined) state[key] = record[key];
@@ -182,7 +209,11 @@ function attachLineReader(socket, onMessage) {
         continue;
       }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        onMessage(parsed);
+        try {
+          Promise.resolve(onMessage(parsed)).catch(() => {});
+        } catch {
+          // Keep the broker alive if an IPC handler throws synchronously.
+        }
       }
     }
   });
@@ -236,14 +267,19 @@ function validateDeliverPayload(body) {
 export async function startBroker({
   home,
   env = process.env,
-  idleMs = Number(env.AM_BROKER_IDLE_MS ?? 10000),
+  idleMs = parseIdleMs(env.AM_BROKER_IDLE_MS),
   onClose,
 } = {}) {
   const resolvedHome = resolve(home || amHome(env));
   const stateEnv = { ...env, AM_HOME: resolvedHome };
-  const paths = brokerPaths(resolvedHome, stateEnv);
-  ensureHome(resolvedHome);
-  mkdirSync(paths.runtimeDir, { recursive: true, mode: 0o700 });
+  const paths = writableBrokerPaths(resolvedHome, stateEnv);
+  if (!paths.fallback) {
+    try {
+      ensureHome(resolvedHome);
+    } catch (err) {
+      if (!isDenied(err)) throw err;
+    }
+  }
   await preparePosixSocket(paths);
 
   const secret = randomBytes(32).toString('hex');
@@ -262,15 +298,24 @@ export async function startBroker({
   let infoWritten = false;
   let ipcBound = false;
 
-  const listActiveSessions = () => [...sessions.values()].map((s) => ({
-    sessionId: s.sessionId,
-    clientName: s.clientName,
-    harness: s.harness,
-    label: s.label,
-    cwd: s.cwd,
-    pid: s.pid,
-    startedAt: s.startedAt,
-  }));
+  const listActiveSessions = () => {
+    const counts = new Map();
+    for (const s of sessions.values()) {
+      counts.set(s.label, (counts.get(s.label) ?? 0) + 1);
+    }
+    return [...sessions.values()].map((s) => {
+      const suffix = Number.isInteger(s.pid) ? ` (${s.pid})` : ` (${s.sessionId.slice(0, 6)})`;
+      return {
+        sessionId: s.sessionId,
+        clientName: s.clientName,
+        harness: s.harness,
+        label: counts.get(s.label) > 1 ? `${s.label}${suffix}` : s.label,
+        cwd: s.cwd,
+        pid: s.pid,
+        startedAt: s.startedAt,
+      };
+    });
+  };
 
   const emitTargets = (entry, active = listActiveSessions()) => {
     if (entry.res.writableEnded || entry.res.destroyed) return;
@@ -345,14 +390,17 @@ export async function startBroker({
     if (previous && previous.socket !== socket) {
       rejectSessionAcks(sessionId, 'session_offline');
     }
+    const pagesDir = (typeof msg.pagesDir === 'string' && msg.pagesDir.trim())
+      ? resolve(msg.pagesDir)
+      : join(resolvedHome, 'pages');
     sessions.set(sessionId, {
       sessionId,
-      clientName: msg.clientName ?? '',
-      harness: msg.harness ?? '',
-      label: msg.label ?? sessionId,
-      cwd: msg.cwd ?? '',
-      pid: msg.pid ?? null,
-      pagesDir: msg.pagesDir ? resolve(msg.pagesDir) : join(resolvedHome, 'pages'),
+      clientName: typeof msg.clientName === 'string' ? msg.clientName : '',
+      harness: typeof msg.harness === 'string' ? msg.harness : '',
+      label: typeof msg.label === 'string' && msg.label.trim() ? msg.label : sessionId,
+      cwd: typeof msg.cwd === 'string' ? msg.cwd : '',
+      pid: Number.isInteger(msg.pid) && msg.pid > 0 ? msg.pid : null,
+      pagesDir,
       startedAt: Date.now(),
       socket,
     });
@@ -369,16 +417,27 @@ export async function startBroker({
 
   const handleRegisterPage = (socket, msg) => {
     const normalizedId = normalizePageId(msg.pageId);
-    const fileName = basename(String(msg.filePath ?? ''));
-    const rawPagesDir = msg.pagesDir ?? sessions.get(msg.sessionId)?.pagesDir ?? join(resolvedHome, 'pages');
-    if (!normalizedId || !validFileName(fileName) || !msg.filePath) {
-      sendIpcJson(socket, { type: 'error', id: msg.id, error: 'invalid_page' });
+    if (
+      !normalizedId
+      || typeof msg.filePath !== 'string'
+      || !msg.filePath.trim()
+      || (msg.pagesDir !== undefined && typeof msg.pagesDir !== 'string')
+    ) {
+      sendIpcJson(socket, { type: 'error', id: msg.id ?? null, error: 'invalid_page' });
       return;
     }
+    const fileName = basename(msg.filePath);
+    if (!validFileName(fileName)) {
+      sendIpcJson(socket, { type: 'error', id: msg.id ?? null, error: 'invalid_page' });
+      return;
+    }
+    const rawPagesDir = (typeof msg.pagesDir === 'string' && msg.pagesDir.trim())
+      ? msg.pagesDir
+      : (sessions.get(msg.sessionId)?.pagesDir ?? join(resolvedHome, 'pages'));
     const resolvedPagesDir = resolve(rawPagesDir);
     const resolvedFilePath = resolve(msg.filePath);
     if (!isDirectPageFile(resolvedPagesDir, resolvedFilePath, fileName)) {
-      sendIpcJson(socket, { type: 'error', id: msg.id, error: 'invalid_page' });
+      sendIpcJson(socket, { type: 'error', id: msg.id ?? null, error: 'invalid_page' });
       return;
     }
     const token = pageToken(secret, 'pages', fileName);
@@ -399,9 +458,9 @@ export async function startBroker({
     });
   };
 
-  const handleAck = (msg) => {
+  const handleAck = (boundSessionIds, msg) => {
     const pending = pendingAcks.get(msg.id);
-    if (!pending) return;
+    if (!pending || !boundSessionIds.has(pending.sessionId)) return;
     clearTimeout(pending.timer);
     pendingAcks.delete(msg.id);
     pending.resolve({ ok: Boolean(msg.ok), status: msg.status, error: msg.error });
@@ -419,7 +478,7 @@ export async function startBroker({
         handleRegisterPage(socket, msg);
         break;
       case 'ack':
-        handleAck(msg);
+        handleAck(boundSessionIds, msg);
         break;
       default:
         break;
@@ -533,7 +592,7 @@ export async function startBroker({
     }
     if (!Object.keys(part).length) return reply(req, res, 400, 'text/plain; charset=utf-8', 'Nothing to save\n');
     const prev = readMcpState(pageId, stateEnv);
-    const base = prev && prev.version === version ? prev : {};
+    const base = prev && (prev.version === undefined || prev.version === version) ? prev : {};
     const next = { ...mergeState(base, part), version, file };
     if (Buffer.byteLength(JSON.stringify(next), 'utf8') > MAX_STATE_BYTES) {
       return reply(req, res, 413, 'text/plain; charset=utf-8', 'State too large\n');
@@ -639,6 +698,13 @@ export async function startBroker({
         status: ack.status,
       }, cors);
     } catch (err) {
+      if (err.message === 'broker_closed') {
+        return replyJson(req, res, 503, {
+          ok: false,
+          error: 'broker_closed',
+          sessions: listActiveSessions(),
+        }, { ...cors, Connection: 'close' });
+      }
       const offline = err.message === 'session_offline';
       return replyJson(req, res, offline ? 409 : 504, {
         ok: false,
@@ -681,6 +747,7 @@ export async function startBroker({
     closedPromise ??= new Promise((done) => {
       closing = true;
       cancelIdle();
+      const hadPendingAcks = pendingAcks.size > 0;
       for (const [, pending] of pendingAcks) {
         clearTimeout(pending.timer);
         pending.reject(new Error('broker_closed'));
@@ -696,7 +763,9 @@ export async function startBroker({
       for (const socket of ipcSockets) socket.destroy();
       ipcSockets.clear();
       if (infoWritten) removeBrokerInfo(paths, secret, port);
+      let forceCloseTimer = null;
       const finish = () => {
+        if (forceCloseTimer) clearTimeout(forceCloseTimer);
         if (process.platform !== 'win32' && ipcBound) {
           rmSync(paths.ipcPath, { force: true });
         }
@@ -710,7 +779,13 @@ export async function startBroker({
       };
       ipcServer.close(onServerClosed);
       httpServer.close(onServerClosed);
-      httpServer.closeAllConnections();
+      if (hadPendingAcks) {
+        httpServer.closeIdleConnections?.();
+        forceCloseTimer = setTimeout(() => httpServer.closeAllConnections(), 50);
+        forceCloseTimer.unref?.();
+      } else {
+        httpServer.closeAllConnections();
+      }
     });
     return closedPromise;
   };
@@ -784,8 +859,11 @@ async function acquireLockOrProbe(paths, deadlineMs) {
 }
 
 function spawnBrokerProcess(scriptPath, resolvedHome, env) {
+  const resolvedScript = resolve(scriptPath);
+  const neutralCwd = process.platform === 'win32' ? (process.env.SystemRoot || 'C:\\') : '/';
   return new Promise((resolveReady, rejectReady) => {
-    const child = spawn(process.execPath, [scriptPath, '--broker', '--home', resolvedHome], {
+    const child = spawn(process.execPath, [resolvedScript, '--broker', '--home', resolvedHome], {
+      cwd: neutralCwd,
       detached: true,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -863,7 +941,7 @@ export async function ensureBroker({ home, env = process.env, scriptPath } = {})
   if (!scriptPath) throw new Error('ensureBroker requires scriptPath');
   const resolvedHome = resolve(home || amHome(env));
   const stateEnv = { ...env, AM_HOME: resolvedHome };
-  const paths = brokerPaths(resolvedHome, stateEnv);
+  const paths = writableBrokerPaths(resolvedHome, stateEnv);
   const existing = await probeBroker(paths);
   if (existing) return existing;
 

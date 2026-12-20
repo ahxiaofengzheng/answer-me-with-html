@@ -574,3 +574,55 @@ test('install: standalone am-mcp.mjs runs install codex with zero node_modules a
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('install: JSON config handles UTF-8 BOM, invalid JSON includes file path and cause, and bare Claude disable key suppresses namespaced plugin', async () => {
+  const { installHarness } = await import('../src/harness-install.js');
+  const tmp = mkdtempSync(join(tmpdir(), 'am-install-bom-'));
+  try {
+    const home = join(tmp, 'home');
+    const claudeDir = join(tmp, 'claude');
+    const scriptPath = 'C:\\test\\am-mcp.mjs';
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(claudeDir, 'plugins'), { recursive: true });
+
+    // Bare key "answer-me-with-html": false in BOM-prefixed settings.json suppresses "answer-me-with-html@answer-me-with-html".
+    writeFileSync(
+      join(claudeDir, 'settings.json'),
+      `\uFEFF${JSON.stringify({ enabledPlugins: { 'answer-me-with-html': false } })}`,
+      'utf8',
+    );
+    writeFileSync(
+      join(claudeDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ version: 2, plugins: { 'answer-me-with-html@answer-me-with-html': [{ version: VERSION }] } }),
+      'utf8',
+    );
+
+    // UTF-8 BOM-prefixed .claude.json updates cleanly.
+    const claudeJson = join(home, '.claude.json');
+    writeFileSync(
+      claudeJson,
+      `\uFEFF${JSON.stringify({ theme: 'light', mcpServers: {} }, null, 2)}`,
+      'utf8',
+    );
+    const updated = await installHarness('claude', { home, env: { CLAUDE_CONFIG_DIR: claudeDir }, scriptPath, execPath: 'node' });
+    assert.equal(updated.action, 'updated');
+    const parsed = JSON.parse(readFileSync(claudeJson, 'utf8'));
+    assert.equal(parsed.theme, 'light');
+    assert.deepEqual(parsed.mcpServers['answer-me-with-html'], { command: 'node', args: [scriptPath] });
+
+    // Invalid JSON throws Error naming the file path and preserving the original SyntaxError cause.
+    writeFileSync(claudeJson, '{not valid json', 'utf8');
+    await assert.rejects(
+      () => installHarness('claude', { home, env: { CLAUDE_CONFIG_DIR: claudeDir }, scriptPath, execPath: 'node' }),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.ok(err.message.includes('Invalid JSON in'));
+        assert.ok(err.message.includes(claudeJson));
+        assert.ok(err.cause instanceof SyntaxError);
+        return true;
+      },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

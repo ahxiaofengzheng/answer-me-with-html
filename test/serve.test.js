@@ -556,7 +556,8 @@ test('serve events: a change sends one event to that page only, and other pages 
 
 test('serve events: the reload script is added only to served pages, never to the file, a rendered page or a video', async () => {
   const page = renderDoc('---\nlang: he\n---\n## א\nטקסט', {}, {}, {}).html;
-  assert.doesNotMatch(page, /data-live=|EventSource/, 'a rendered page (and its file:// view) has no reload script');
+  assert.doesNotMatch(page, /data-live=|data-am-save=|data-am-state=|data-am-broker=/, 'a rendered page (and its file:// view) has no reload or server injection');
+  assert.ok(!page.includes('am-scroll:'), 'a rendered page has no live-reload scroll script');
   writeFileSync(join(home, 'pages', 'he.html'), page);
   const r = await get(urlOf('pages', 'he.html'));
   assert.equal(r.status, 200);

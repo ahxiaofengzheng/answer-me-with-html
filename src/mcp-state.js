@@ -24,7 +24,7 @@ export function pageIdFromFile(file) {
 export function managedPageFolders(env, config) {
   const folders = [resolve(pagesDir(env, config))];
   try {
-    const tmp = checkedTempHome();
+    const tmp = checkedTempHome({ env });
     if (tmp) {
       const tmpPages = resolve(tmp, 'pages');
       if (!folders.includes(tmpPages)) folders.push(tmpPages);
@@ -71,7 +71,7 @@ export function mcpStatePath(home, pageId) {
 export function readMcpState(pageId, env) {
   const dirs = [amHome(env)];
   try {
-    const tmp = checkedTempHome();
+    const tmp = checkedTempHome({ env });
     if (tmp && resolve(tmp) !== resolve(dirs[0])) dirs.push(tmp);
   } catch {
     // Ignore untrusted temp folder when reading state.
@@ -102,7 +102,7 @@ export function writeMcpState(pageId, nextState, env) {
     return { file: primary };
   } catch (e) {
     if (!isDenied(e)) throw e;
-    const tmp = checkedTempHome({ create: true });
+    const tmp = checkedTempHome({ create: true, env });
     const spare = mcpStatePath(tmp, pageId);
     writeAtomic(spare, json, 0o600);
     return { file: spare };
