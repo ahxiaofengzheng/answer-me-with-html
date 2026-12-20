@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { configPath, readConfig, setConfig, resetConfig, CONFIG_KEYS, ConfigError, pagesDir } from '../src/config.js';
+import { configPath, readConfig, setConfig, resetConfig, CONFIG_KEYS, ConfigError, pagesDir, resolveStorageMode } from '../src/config.js';
 import { renderDoc } from '../src/render.js';
 
 let home;
@@ -19,7 +19,7 @@ test('configPath: is AM_HOME/config.json', () => {
 });
 
 test('readConfig: returns the defaults when the file does not exist', () => {
-  assert.deepEqual(readConfig(env).values, { open: true, theme: 'auto', mode: 'auto', style: '80', voice: 'auto', update_check: true, close_after_reply: false, comments_open: false, colophon: true, pages_dir: '', scale: 1, resize: false });
+  assert.deepEqual(readConfig(env).values, { open: true, theme: 'auto', mode: 'auto', style: '80', voice: 'auto', update_check: true, close_after_reply: false, comments_open: false, colophon: true, pages_dir: '', storage: 'workspace', scale: 1, resize: false });
 });
 
 test('setConfig: booleans accept on/off/true/false/`开`/`关` and are written to the file', () => {
@@ -60,7 +60,7 @@ test('resetConfig: resets one key or all keys to the defaults', () => {
   setConfig('open', 'off', env);
   setConfig('theme', 'shadcn', env);
   resetConfig('open', env);
-  assert.deepEqual(readConfig(env).values, { open: true, theme: 'shadcn', mode: 'auto', style: '80', voice: 'auto', update_check: true, close_after_reply: false, comments_open: false, colophon: true, pages_dir: '', scale: 1, resize: false });
+  assert.deepEqual(readConfig(env).values, { open: true, theme: 'shadcn', mode: 'auto', style: '80', voice: 'auto', update_check: true, close_after_reply: false, comments_open: false, colophon: true, pages_dir: '', storage: 'workspace', scale: 1, resize: false });
   resetConfig(undefined, env);
   assert.equal(existsSync(configPath(env)), false);
 });
@@ -74,7 +74,7 @@ test('readConfig: falls back to the defaults with a warning when the file is bro
 
 test('readConfig: ignores unknown keys and invalid values', () => {
   writeFileSync(configPath(env), JSON.stringify({ open: 'yes-ish', theme: 'shadcn', extra: 1 }));
-  assert.deepEqual(readConfig(env).values, { open: true, theme: 'shadcn', mode: 'auto', style: '80', voice: 'auto', update_check: true, close_after_reply: false, comments_open: false, colophon: true, pages_dir: '', scale: 1, resize: false });
+  assert.deepEqual(readConfig(env).values, { open: true, theme: 'shadcn', mode: 'auto', style: '80', voice: 'auto', update_check: true, close_after_reply: false, comments_open: false, colophon: true, pages_dir: '', storage: 'workspace', scale: 1, resize: false });
 });
 
 test('scale: a number from 0.8 to 1.5 in steps of 0.05, stored as a number', () => {
@@ -124,4 +124,38 @@ test('render: config gives the defaults, explicit draft frontmatter wins', () =>
   assert.match(explicit.html, /data-theme="blueprint"/);
   const flag = renderDoc('---\ntheme: blueprint\n---\n## A\nx', { theme: 'shadcn' }, defaults);
   assert.match(flag.html, /data-theme="shadcn"/, 'command-line arguments win');
+});
+
+test('storage: enum workspace | global, default workspace, and invalid value throws ConfigError', () => {
+  assert.equal(CONFIG_KEYS.storage.type, 'enum');
+  assert.deepEqual(CONFIG_KEYS.storage.choices, ['workspace', 'global']);
+  assert.equal(CONFIG_KEYS.storage.default, 'workspace');
+  assert.equal(readConfig(env).values.storage, 'workspace');
+
+  setConfig('storage', 'global', env);
+  assert.equal(readConfig(env).values.storage, 'global');
+  setConfig('storage', 'workspace', env);
+  assert.equal(readConfig(env).values.storage, 'workspace');
+  assert.throws(() => setConfig('storage', 'cloud', env), (e) => e instanceof ConfigError && /workspace \| global/.test(e.message));
+});
+
+test('resolveStorageMode: respects pages_dir > explicit storage > AM_HOME > workspace default', () => {
+  // Implicit AM_HOME without explicit storage resolves to global
+  assert.equal(resolveStorageMode(env, readConfig(env)), 'global');
+
+  // Explicit storage: workspace in config.stored overrides AM_HOME
+  setConfig('storage', 'workspace', env);
+  assert.equal(resolveStorageMode(env, readConfig(env)), 'workspace');
+
+  // Non-empty pages_dir overrides explicit storage: workspace
+  setConfig('pages_dir', 'custom-pages', env);
+  assert.equal(resolveStorageMode(env, readConfig(env)), 'global');
+  resetConfig('pages_dir', env);
+
+  // Explicit storage: global without AM_HOME
+  assert.equal(resolveStorageMode({}, { values: { storage: 'global', pages_dir: '' }, stored: { storage: 'global' } }), 'global');
+
+  // Neither AM_HOME nor pages_dir nor explicit storage -> default workspace
+  assert.equal(resolveStorageMode({}, { values: { storage: 'workspace', pages_dir: '' }, stored: {} }), 'workspace');
+  assert.equal(resolveStorageMode({ AM_HOME: '   ' }, { values: { storage: 'workspace', pages_dir: '' }, stored: {} }), 'workspace');
 });

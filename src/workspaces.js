@@ -1,0 +1,300 @@
+// Workspace root resolution, .answer-me-with-html/.gitignore initialization, and <amHome>/workspaces.json index.
+import {
+  lstatSync,
+  mkdirSync,
+  openSync,
+  closeSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { amHome } from './config.js';
+import { ensureHome, tempHome } from './home.js';
+import { isDenied, renameOver } from './sys.js';
+
+const WS_DIR_NAME = '.answer-me-with-html';
+const MAX_WORKSPACES = 50;
+
+const normalizeForCompare = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+const samePath = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
+const isDir = (p) => Boolean(statSync(p, { throwIfNoEntry: false })?.isDirectory());
+
+// Check that <root>/.answer-me-with-html is absent or a real non-symlink directory.
+function hasValidWorkspaceSlot(root) {
+  const info = lstatSync(join(resolve(root), WS_DIR_NAME), { throwIfNoEntry: false });
+  return !info || (!info.isSymbolicLink() && info.isDirectory());
+}
+
+// Check that <root>/.answer-me-with-html exists as a real non-symlink directory.
+function hasExistingWorkspaceSlot(root) {
+  const info = lstatSync(join(resolve(root), WS_DIR_NAME), { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
+}
+
+/** Return true when dir is a filesystem, home, Desktop, Downloads, temp, or system bare root that must never host .answer-me-with-html. */
+export function isExcludedWorkspaceRoot(dir, env = process.env) {
+  if (!dir || typeof dir !== 'string') return true;
+  const resolved = resolve(dir);
+  const home = homedir();
+  const candidates = [
+    parse(resolved).root,
+    home,
+    join(home, 'Desktop'),
+    join(home, 'Downloads'),
+    amHome(env),
+    tempHome(env),
+    tempHome(),
+    tmpdir(),
+    env?.SystemRoot,
+    '/usr',
+    '/etc',
+    'C:\\Windows',
+  ].filter(Boolean);
+  const norm = normalizeForCompare(resolved);
+  return candidates.some((c) => normalizeForCompare(c) === norm);
+}
+
+// Walk upward from an existing directory looking for .git (directory or worktree file), stopping strictly before homedir() and excluded roots.
+function findGitRootRaw(startDir, env = process.env) {
+  let cur = resolve(startDir);
+  if (!isDir(cur)) return null;
+  const home = resolve(homedir());
+  while (true) {
+    if (isExcludedWorkspaceRoot(cur, env) || samePath(cur, home)) return null;
+    const gitStat = lstatSync(join(cur, '.git'), { throwIfNoEntry: false });
+    if (gitStat && (gitStat.isDirectory() || gitStat.isFile())) return cur;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function findGitRoot(startDir, env = process.env) {
+  const root = findGitRootRaw(startDir, env);
+  return root && hasValidWorkspaceSlot(root) ? root : null;
+}
+
+function parseMcpRoot(entry, cwd) {
+  const raw = typeof entry === 'string' ? entry : entry?.uri;
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^file:/i.test(trimmed)) {
+    try {
+      return resolve(fileURLToPath(trimmed));
+    } catch {
+      return null;
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(trimmed)) return null;
+  return resolve(cwd, trimmed);
+}
+
+function isInsideOrSame(parentDir, childDir) {
+  const rel = relative(resolve(parentDir), resolve(childDir));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function orderMcpRoots(mcpRoots, cwd) {
+  const parsed = mcpRoots.map((entry) => parseMcpRoot(entry, cwd)).filter(Boolean);
+  const enclosing = [];
+  const others = [];
+  for (const r of parsed) {
+    (isInsideOrSame(r, cwd) ? enclosing : others).push(r);
+  }
+  return [...enclosing, ...others];
+}
+
+/** Resolve the active workspace root from explicit projectDir or auto-detected draftPath, mcpRoots, and cwd. */
+export function resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd = process.cwd(), env = process.env } = {}) {
+  if (projectDir !== undefined && projectDir !== null && String(projectDir).trim() !== '') {
+    const target = resolve(cwd, String(projectDir).trim());
+    if (isExcludedWorkspaceRoot(target, env) || !isDir(target)) return null;
+    const gitRoot = findGitRootRaw(target, env);
+    const chosen = gitRoot ?? target;
+    return hasValidWorkspaceSlot(chosen) ? chosen : null;
+  }
+
+  if (draftPath !== undefined && draftPath !== null && String(draftPath).trim() !== '') {
+    const fromDraft = findGitRoot(dirname(resolve(cwd, String(draftPath).trim())), env);
+    if (fromDraft) return fromDraft;
+  }
+
+  if (Array.isArray(mcpRoots)) {
+    for (const candidate of orderMcpRoots(mcpRoots, cwd)) {
+      const fromRoot = findGitRoot(candidate, env);
+      if (fromRoot) return fromRoot;
+    }
+  }
+
+  if (cwd !== undefined && cwd !== null && String(cwd).trim() !== '') {
+    return findGitRoot(resolve(String(cwd).trim()), env);
+  }
+  return null;
+}
+
+/** Create <workspaceRoot>/.answer-me-with-html and initialize .gitignore ('*\n') without overwriting an existing one. */
+export function ensureWorkspacePagesDir(workspaceRoot, env = process.env) {
+  if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+    return { ok: false, workspacePagesRoot: '', error: 'Missing workspace root' };
+  }
+  const root = resolve(workspaceRoot);
+  const workspacePagesRoot = join(root, WS_DIR_NAME);
+  if (isExcludedWorkspaceRoot(root, env) || !isDir(root)) {
+    return { ok: false, workspacePagesRoot, error: `Invalid workspace root: ${root}` };
+  }
+  const existing = lstatSync(workspacePagesRoot, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
+  }
+  try {
+    mkdirSync(workspacePagesRoot, { recursive: true });
+    const created = lstatSync(workspacePagesRoot, { throwIfNoEntry: false });
+    if (!created || created.isSymbolicLink() || !created.isDirectory()) {
+      return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
+    }
+  } catch (e) {
+    return { ok: false, workspacePagesRoot, error: e.message, denied: isDenied(e) };
+  }
+  try {
+    writeFileSync(join(workspacePagesRoot, '.gitignore'), '*\n', { flag: 'wx' });
+  } catch (e) {
+    if (e.code !== 'EEXIST') {
+      return { ok: false, workspacePagesRoot, error: e.message, denied: isDenied(e) };
+    }
+  }
+  return { ok: true, workspacePagesRoot };
+}
+
+/** Return the 12-char lowercase hex SHA-256 key for a workspace root path. */
+export function workspaceKey(workspaceRoot) {
+  return createHash('sha256').update(resolve(workspaceRoot)).digest('hex').slice(0, 12);
+}
+
+/** Return the path to <amHome>/workspaces.json. */
+export function workspaceIndexPath(env = process.env) {
+  return join(amHome(env), 'workspaces.json');
+}
+
+/** Read, validate, deduplicate, and prune the global workspace index, sorted newest lastUsedAt first. */
+export function readWorkspaceIndex(env = process.env) {
+  const file = workspaceIndexPath(env);
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return [];
+  }
+  const entries = Array.isArray(raw?.workspaces) ? raw.workspaces : [];
+  const byPath = new Map();
+  for (const entry of entries) {
+    if (!entry || typeof entry.root !== 'string' || !entry.root.trim()) continue;
+    const root = resolve(entry.root);
+    if (isExcludedWorkspaceRoot(root, env) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
+    const lastUsedAt = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : 0;
+    const id = normalizeForCompare(root);
+    const prev = byPath.get(id);
+    if (!prev || lastUsedAt > prev.lastUsedAt) {
+      byPath.set(id, {
+        root,
+        key: workspaceKey(root),
+        name: basename(root) || root,
+        lastUsedAt,
+      });
+    }
+  }
+  return [...byPath.values()]
+    .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
+    .slice(0, MAX_WORKSPACES);
+}
+
+function writeIndexAtomic(file, data) {
+  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  let fd = null;
+  let created = false;
+  try {
+    fd = openSync(tmp, 'wx', 0o600);
+    created = true;
+    writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+    closeSync(fd);
+    fd = null;
+    renameOver(tmp, file);
+  } finally {
+    if (fd !== null) closeSync(fd);
+    if (created) rmSync(tmp, { force: true });
+  }
+}
+
+/** Record or bump a workspace root in <amHome>/workspaces.json atomically with mode 0600. */
+export function registerWorkspace(workspaceRoot, env = process.env) {
+  if (env?.AM_NO_WORKSPACE_INDEX === '1') return false;
+  if (!workspaceRoot || typeof workspaceRoot !== 'string') return false;
+  const root = resolve(workspaceRoot);
+  if (isExcludedWorkspaceRoot(root, env) || !isDir(root) || !hasExistingWorkspaceSlot(root)) {
+    return false;
+  }
+  const entry = {
+    root,
+    key: workspaceKey(root),
+    name: basename(root) || root,
+    lastUsedAt: Date.now(),
+  };
+  const rest = readWorkspaceIndex(env).filter((item) => !samePath(item.root, root));
+  const workspaces = [entry, ...rest]
+    .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
+    .slice(0, MAX_WORKSPACES);
+  try {
+    ensureHome(amHome(env));
+    writeIndexAtomic(workspaceIndexPath(env), { version: 1, workspaces });
+    return true;
+  } catch (e) {
+    if (isDenied(e)) return false;
+    throw e;
+  }
+}
+
+/** Resolve a 12-char workspace key using extraRoots first, then the global workspace index. */
+export function workspaceForKey(key, env = process.env, extraRoots = []) {
+  if (!key || typeof key !== 'string') return null;
+  for (const extra of extraRoots ?? []) {
+    if (!extra || typeof extra !== 'string') continue;
+    const root = resolve(extra);
+    if (!isExcludedWorkspaceRoot(root, env) && workspaceKey(root) === key && isDir(root) && hasValidWorkspaceSlot(root)) {
+      return root;
+    }
+  }
+  const match = readWorkspaceIndex(env).find((item) => item.key === key);
+  return match ? match.root : null;
+}
+
+/** Parse <workspaceRoot>/.answer-me-with-html/<session>/<file>.html, rejecting symlinks, excluded roots, and invalid depths. */
+export function workspaceRootFromPagePath(filePath, env = process.env) {
+  if (!filePath || typeof filePath !== 'string') return null;
+  const resolvedFile = resolve(filePath);
+  const fileName = basename(resolvedFile);
+  if (!fileName.endsWith('.html') || fileName === '.html') return null;
+  const sessionDir = dirname(resolvedFile);
+  const session = basename(sessionDir);
+  if (!session || session === '.' || session === '..') return null;
+  const workspacePagesRoot = dirname(sessionDir);
+  if (basename(workspacePagesRoot) !== WS_DIR_NAME) return null;
+  const workspaceRoot = dirname(workspacePagesRoot);
+  if (!workspaceRoot || samePath(workspaceRoot, workspacePagesRoot)) return null;
+  if (isExcludedWorkspaceRoot(workspaceRoot, env)) return null;
+
+  const rootStat = statSync(workspaceRoot, { throwIfNoEntry: false });
+  if (rootStat && !rootStat.isDirectory()) return null;
+  const pagesStat = lstatSync(workspacePagesRoot, { throwIfNoEntry: false });
+  if (pagesStat && (pagesStat.isSymbolicLink() || !pagesStat.isDirectory())) return null;
+  const sessionStat = lstatSync(sessionDir, { throwIfNoEntry: false });
+  if (sessionStat && (sessionStat.isSymbolicLink() || !sessionStat.isDirectory())) return null;
+  const fileStat = lstatSync(resolvedFile, { throwIfNoEntry: false });
+  if (fileStat && (fileStat.isSymbolicLink() || !fileStat.isFile())) return null;
+
+  return { workspaceRoot, workspacePagesRoot, session, fileName };
+}
