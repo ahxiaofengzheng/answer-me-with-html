@@ -62,9 +62,11 @@ function showEmpty(recentPages = []) {
       const title = document.createElement('strong');
       title.textContent = item.title || item.fileName || item.pageId;
       const meta = document.createElement('span');
-      meta.textContent = item.fileName || item.filePath || '';
+      meta.textContent = item.workspaceName
+        ? `${item.workspaceName} · ${item.session || item.fileName || item.filePath || ''}`
+        : (item.fileName || item.filePath || '');
       btn.append(title, meta);
-      btn.addEventListener('click', () => openPageById(item.pageId));
+      btn.addEventListener('click', () => openPageById(item.pageId, item.filePath));
       li.append(btn);
       list.append(li);
     }
@@ -81,6 +83,7 @@ function mountPage(payload) {
   activeScope = null;
   clearMountedPage({ mount, styleEl: pageStyle });
 
+  const fileArg = payload.filePath ? { filePath: payload.filePath } : {};
   const hostCaps = app.getHostCapabilities();
   if (!hostCaps?.message) {
     hasMountedPage = false;
@@ -91,7 +94,10 @@ function mountPage(payload) {
       mount,
       payload,
       openBrowser: async (args) => {
-        const res = await app.callServerTool({ name: 'am_app_open_browser', arguments: args });
+        const res = await app.callServerTool({
+          name: 'am_app_open_browser',
+          arguments: { ...args, ...fileArg },
+        });
         if (res?.isError) throw new Error('Failed to open browser');
         return res?.structuredContent;
       },
@@ -122,6 +128,7 @@ function mountPage(payload) {
   const restored = payload.state && typeof payload.state === 'object' ? structuredClone(payload.state) : {};
   window.__amMcp = {
     pageId: payload.pageId,
+    ...fileArg,
     canSend: Boolean(hostCaps?.message),
     restored,
     sendMessage: async (text) => {
@@ -129,7 +136,10 @@ function mountPage(payload) {
       if (res?.isError) throw new Error('Host rejected message');
     },
     saveState: async (patch) => {
-      await app.callServerTool({ name: 'am_app_save_state', arguments: { pageId: payload.pageId, patch } });
+      await app.callServerTool({
+        name: 'am_app_save_state',
+        arguments: { pageId: payload.pageId, ...fileArg, patch },
+      });
     },
     openLink: async (url) => {
       await app.openLink({ url });
@@ -169,11 +179,14 @@ function mountPage(payload) {
   runPageRuntime(scope, features);
 }
 
-async function openPageById(pageId) {
+async function openPageById(pageId, filePath) {
   const token = ++activeLoadToken;
   setStatus('Loading page...');
   try {
-    const res = await app.callServerTool({ name: 'am_app_get_page', arguments: { pageId } });
+    const res = await app.callServerTool({
+      name: 'am_app_get_page',
+      arguments: filePath ? { pageId, filePath } : { pageId },
+    });
     if (token !== activeLoadToken) return;
     if (res?.isError || !res?.structuredContent?.html) {
       setStatus('Failed to load page.');
@@ -202,7 +215,7 @@ async function handleToolResult(result) {
       mountPage(data);
       return;
     }
-    await openPageById(data.pageId);
+    await openPageById(data.pageId, data.filePath);
     return;
   }
   if (data.html && token === activeLoadToken) {

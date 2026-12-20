@@ -2,15 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, utimesSync, existsSync, symlinkSync } from 'node:fs';
-import { join, basename, resolve } from 'node:path';
+import { join, basename, dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { EXTENSION_ID, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { createMcpServer } from '../src/mcp.js';
-import { shouldOpen as pageIoShouldOpen } from '../src/page-io.js';
+import { shouldOpen as pageIoShouldOpen, sessionDateStamp } from '../src/page-io.js';
 import { shouldOpen as cliShouldOpen } from '../src/cli.js';
 import { ensureWorkspacePagesDir, registerWorkspace } from '../src/workspaces.js';
 import {
@@ -63,8 +64,8 @@ function makeStubBroker(overrides = {}) {
       state.connected = true;
       return { sessionId: state.sessionId, port: 4321, secret: 'sec', baseUrl: 'http://127.0.0.1:4321', label: 'Stub' };
     },
-    async registerPage({ pageId, filePath }) {
-      registered.push({ pageId, filePath });
+    async registerPage({ pageId, filePath, pagesDir, workspaceRoot }) {
+      registered.push({ pageId, filePath, pagesDir, workspaceRoot });
       return {
         url: `http://127.0.0.1:4321/p/tok/${basename(filePath)}`,
         token: 'tok',
@@ -139,9 +140,11 @@ async function connectPair({
   capabilities: customCapabilities,
   clientName = 'test-client',
   env,
+  cwd = ROOT,
   openUrl = () => true,
   brokerClient,
   useRealBroker = false,
+  setupClient,
 } = {}) {
   const capabilities = customCapabilities ?? (uiCap
     ? { extensions: { [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } } }
@@ -151,12 +154,13 @@ async function connectPair({
   const created = createMcpServer({
     home,
     env: activeEnv,
-    cwd: ROOT,
+    cwd,
     openUrl,
     ...(chosenBroker !== undefined ? { brokerClient: chosenBroker } : {}),
   });
   const { server } = created;
   const client = new Client({ name: clientName, version: '1.0.0' }, { capabilities });
+  if (typeof setupClient === 'function') setupClient(client);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   return {
@@ -1322,6 +1326,514 @@ test('mcp-state workspace lookup: skips and rejects symlinked session dirs and .
     if (linkHtmlFile) {
       assert.equal(findPageById('2026-12-20-setup/02-linked-file', env, config, { workspaceRoot: repo }), null);
       assert.ok(resolveExplicitPage({ page: linkHtmlFile }, env, config, base, { workspaceRoot: repo }).error);
+    }
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('workspace mode: multi-turn session grouping, explicit session switching, and cross-server untitled disambiguation', async () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'workspace' }));
+    const env = makeIsolatedEnv(home);
+    const repo = join(base, 'repo-session');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+
+    const today = sessionDateStamp();
+    const chineseDraft = `---\ntitle: 架构设计评审\nstyle: off\n---\n\n## 核心模块\n\n使用本地项目目录保存页面。\n`;
+
+    const pair = await connectPair({ home, env, cwd: repo });
+    try {
+      const instructions = pair.client.getInstructions();
+      assert.match(instructions, /\bsession\b/);
+      assert.match(instructions, /\bfile\b/);
+      assert.match(instructions, /\bproject_dir\b/);
+
+      // 1st call: explicit session + file with Chinese draft
+      const r1 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: chineseDraft, session: 'dsh-broker', file: 'architecture' },
+      });
+      assert.equal(r1.isError, undefined, r1.content?.map((c) => c.text).join('\n'));
+      const sc1 = r1.structuredContent;
+      const expectedDir1 = join(repo, '.answer-me-with-html', `${today}-dsh-broker`);
+      assert.equal(sc1.filePath, resolve(expectedDir1, '01-architecture.html'));
+      assert.equal(sc1.pageId, `${today}-dsh-broker/01-architecture`);
+      assert.equal(sc1.session, `${today}-dsh-broker`);
+      assert.equal(sc1.workspaceRoot, resolve(repo));
+      assert.equal(sc1.workspaceName, 'repo-session');
+      assert.equal(sc1.scope, 'workspace');
+      assert.ok(existsSync(sc1.filePath));
+      assert.equal(readFileSync(join(repo, '.answer-me-with-html', '.gitignore'), 'utf8'), '*\n');
+      assert.equal(pair.broker.registered[0].workspaceRoot, resolve(repo));
+
+      // Verify repo registered in workspaces.json
+      const wsIndex = JSON.parse(readFileSync(join(home, 'workspaces.json'), 'utf8'));
+      assert.ok(wsIndex.workspaces.some((w) => resolve(w.root) === resolve(repo)));
+
+      // 2nd call: same explicit session -> 02-verify.html
+      const r2 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: chineseDraft, session: 'dsh-broker', file: 'verify' },
+      });
+      assert.equal(r2.isError, undefined);
+      assert.equal(r2.structuredContent.filePath, resolve(expectedDir1, '02-verify.html'));
+      assert.equal(r2.structuredContent.pageId, `${today}-dsh-broker/02-verify`);
+
+      // 3rd call: omit session -> reuses boundSessionByWorkspace -> 03-summary.html
+      const r3 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: chineseDraft, file: 'summary' },
+      });
+      assert.equal(r3.isError, undefined);
+      assert.equal(r3.structuredContent.filePath, resolve(expectedDir1, '03-summary.html'));
+      assert.equal(r3.structuredContent.pageId, `${today}-dsh-broker/03-summary`);
+
+      // 4th call: switch explicit session -> new topic folder 01-start.html
+      const r4 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: chineseDraft, session: 'new-topic', file: 'start' },
+      });
+      assert.equal(r4.isError, undefined);
+      const expectedDir2 = join(repo, '.answer-me-with-html', `${today}-new-topic`);
+      assert.equal(r4.structuredContent.filePath, resolve(expectedDir2, '01-start.html'));
+      assert.equal(r4.structuredContent.pageId, `${today}-new-topic/01-start`);
+
+      // 5th call: omit session -> stays in new-topic (02-follow-up.html)
+      const r5 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: chineseDraft, file: 'follow-up' },
+      });
+      assert.equal(r5.isError, undefined);
+      assert.equal(r5.structuredContent.filePath, resolve(expectedDir2, '02-follow-up.html'));
+      assert.equal(r5.structuredContent.pageId, `${today}-new-topic/02-follow-up`);
+    } finally {
+      await pair.close();
+    }
+
+    // Untitled / non-ASCII-only drafts without session across two separate createMcpServer instances
+    const repoUntitled = join(base, 'repo-untitled');
+    mkdirSync(join(repoUntitled, '.git'), { recursive: true });
+    const untitledCnDraft = `---\nstyle: off\n---\n\n## 中文节\n\n纯中文无英文标题。\n`;
+
+    const pairA = await connectPair({ home, env, cwd: repoUntitled });
+    try {
+      const a1 = await pairA.client.callTool({ name: 'am_render', arguments: { draft: untitledCnDraft } });
+      assert.equal(a1.isError, undefined);
+      assert.equal(a1.structuredContent.pageId, `${today}-session/01-page`);
+      const a2 = await pairA.client.callTool({ name: 'am_render', arguments: { draft: untitledCnDraft } });
+      assert.equal(a2.structuredContent.pageId, `${today}-session/02-page`);
+    } finally {
+      await pairA.close();
+    }
+
+    const pairB = await connectPair({ home, env, cwd: repoUntitled });
+    try {
+      const b1 = await pairB.client.callTool({ name: 'am_render', arguments: { draft: untitledCnDraft } });
+      assert.equal(b1.isError, undefined);
+      assert.equal(b1.structuredContent.pageId, `${today}-session-2/01-page`);
+    } finally {
+      await pairB.close();
+    }
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('workspace mode: scoped args.replace overwrites in place, preserves broker URL & mcp-state, and supports .html suffix', async () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'workspace' }));
+    const env = makeIsolatedEnv(home, { CI: '', AM_NO_OPEN: '1' });
+    const repo = join(base, 'repo-replace');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+
+    const pair = await connectPair({ home, env, cwd: repo, uiCap: false, useRealBroker: true });
+    try {
+      const initialDraft = `---\ntitle: Initial Architecture\nstyle: off\n---\n\n## Option A\n\nVersion one.\n`;
+      const rendered = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: initialDraft, session: 'dsh-broker', file: 'architecture' },
+      });
+      assert.equal(rendered.isError, undefined);
+      const { pageId, filePath, brokerUrl } = rendered.structuredContent;
+      assert.match(pageId, /^\d{4}-\d{2}-\d{2}-dsh-broker\/01-architecture$/);
+
+      // Save comment via am_app_save_state AND stamp version via Broker PUT /r/
+      const saved = await pair.client.callTool({
+        name: 'am_app_save_state',
+        arguments: {
+          pageId,
+          filePath,
+          patch: { reply: { comments: { 'option-a': 'Keep rollback note' } } },
+        },
+      });
+      assert.equal(saved.isError, undefined);
+
+      const stateUrl = brokerUrl.replace('/p/', '/r/');
+      const putRes = await httpReq(stateUrl, {
+        method: 'PUT',
+        headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty' },
+        body: { remark: [{ key: 'rk-ws', kind: 'question', note: 'Verify in-place' }] },
+      });
+      assert.equal(putRes.status, 204);
+
+      // Replace by scoped page_id without .html (passing ignored new file name)
+      const updatedDraft = `---\ntitle: Updated Architecture\nstyle: off\n---\n\n## Option A\n\nVersion two replaced.\n`;
+      const rep1 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { replace: pageId, draft: updatedDraft, file: 'ignored-new-name' },
+      });
+      assert.equal(rep1.isError, undefined, rep1.content?.map((c) => c.text).join('\n'));
+      assert.equal(rep1.structuredContent.pageId, pageId);
+      assert.equal(rep1.structuredContent.filePath, filePath);
+      assert.equal(rep1.structuredContent.brokerUrl, brokerUrl);
+      assert.equal(existsSync(join(dirname(filePath), '02-ignored-new-name.html')), false);
+      assert.ok(readFileSync(filePath, 'utf8').includes('Version two replaced.'));
+      assert.equal(rep1.structuredContent.state.reply.comments['option-a'], 'Keep rollback note');
+      assert.equal(rep1.structuredContent.state.remark[0].note, 'Verify in-place');
+
+      // Broker GET /p/ still restores state because version was refreshed
+      const fetched1 = await httpReq(brokerUrl, { headers: { 'Sec-Fetch-Dest': 'document' } });
+      assert.equal(fetched1.status, 200);
+      assert.equal(decodeStateAttr(fetched1.text).reply.comments['option-a'], 'Keep rollback note');
+
+      // Replace by scoped page_id WITH .html suffix
+      const updatedDraft3 = `---\ntitle: Updated Architecture 3\nstyle: off\n---\n\n## Option A\n\nVersion three via .html replace.\n`;
+      const rep2 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { replace: `${pageId}.html`, draft: updatedDraft3 },
+      });
+      assert.equal(rep2.isError, undefined, rep2.content?.map((c) => c.text).join('\n'));
+      assert.equal(rep2.structuredContent.pageId, pageId);
+      assert.equal(rep2.structuredContent.filePath, filePath);
+      assert.ok(readFileSync(filePath, 'utf8').includes('Version three via .html replace.'));
+      assert.equal(rep2.structuredContent.state.reply.comments['option-a'], 'Keep rollback note');
+
+      // Replace by explicit relative/OS file path routes as { page }
+      const updatedDraft4 = `---\ntitle: Updated Architecture 4\nstyle: off\n---\n\n## Option A\n\nVersion four via path replace.\n`;
+      const rep3 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { replace: filePath, draft: updatedDraft4 },
+      });
+      assert.equal(rep3.isError, undefined);
+      assert.equal(rep3.structuredContent.filePath, filePath);
+      assert.ok(readFileSync(filePath, 'utf8').includes('Version four via path replace.'));
+
+      // Missing non-.html replace stays page_id error
+      const missingRep = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { replace: '2026-12-20-dsh-broker/99-missing', draft: updatedDraft4 },
+      });
+      assert.equal(missingRep.isError, true);
+      assert.match(missingRep.content[0].text, /page_id/);
+    } finally {
+      await pair.close();
+      await waitForBrokerCleanup(home);
+    }
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('workspace mode: external cwd with project_dir, codeDir resolution, and fresh server lookup via workspaces.json', async () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'workspace' }));
+    const env = makeIsolatedEnv(home);
+    const outsideDir = join(base, 'outside-cwd');
+    const repo = join(base, 'repo-external');
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src', 'demo.js'), 'export const magicToken = 777;\n');
+
+    const codeDraft = `---\ntitle: External Project\nstyle: off\n---\n\n## Intro\n\nInspect \`src/demo.js:1\`.\n\n\`\`\`js src=src/demo.js\n\`\`\`\n`;
+
+    let pageId;
+    let filePath;
+    const pair1 = await connectPair({ home, env, cwd: outsideDir });
+    try {
+      const rendered = await pair1.client.callTool({
+        name: 'am_render',
+        arguments: { draft: codeDraft, project_dir: repo, session: 'ext-spawn', file: 'code-check' },
+      });
+      assert.equal(rendered.isError, undefined, rendered.content?.map((c) => c.text).join('\n'));
+      pageId = rendered.structuredContent.pageId;
+      filePath = rendered.structuredContent.filePath;
+      assert.ok(filePath.startsWith(resolve(repo, '.answer-me-with-html')));
+      assert.ok(rendered.structuredContent.html.includes('export const magicToken = 777;'));
+      assert.doesNotMatch(rendered.content[0].text, /refs \d+ warning/);
+      assert.equal(pair1.broker.registered[0].workspaceRoot, resolve(repo));
+    } finally {
+      await pair1.close();
+    }
+
+    // Fresh MCP server spawned outside repo without project_dir resolves page via workspaces.json
+    const stubBroker = makeStubBroker({
+      async waitForReply({ pageId: waitedId }) {
+        return {
+          status: 'received',
+          items: [{ messageId: 'm-ws', pageId: waitedId, markdown: '# Re: External\n\nApproved.' }],
+        };
+      },
+    });
+    const pair2 = await connectPair({ home, env, cwd: outsideDir, brokerClient: stubBroker });
+    try {
+      const listed = await pair2.client.callTool({ name: 'am_list_pages', arguments: {} });
+      assert.equal(listed.isError, undefined);
+      assert.equal(listed.structuredContent.pages.length, 1);
+      assert.equal(listed.structuredContent.pages[0].pageId, pageId);
+      assert.equal(listed.structuredContent.pages[0].workspaceRoot, resolve(repo));
+      assert.equal(listed.structuredContent.pages[0].workspaceName, 'repo-external');
+
+      const got = await pair2.client.callTool({ name: 'am_app_get_page', arguments: { pageId } });
+      assert.equal(got.isError, undefined);
+      assert.equal(got.structuredContent.filePath, filePath);
+
+      const saved = await pair2.client.callTool({
+        name: 'am_app_save_state',
+        arguments: { pageId, patch: { reply: { comments: { intro: 'Saved after restart' } } } },
+      });
+      assert.equal(saved.isError, undefined);
+
+      const patched = await pair2.client.callTool({
+        name: 'am_render',
+        arguments: { page_id: pageId, panel: 'Intro', content: 'Patched `src/demo.js:1`\n\n```js src=src/demo.js\n```' },
+      });
+      assert.equal(patched.isError, undefined);
+      assert.ok(patched.structuredContent.html.includes('export const magicToken = 777;'));
+      assert.doesNotMatch(patched.content[0].text, /refs \d+ warning/);
+      assert.equal(patched.structuredContent.state.reply.comments.intro, 'Saved after restart');
+      assert.equal(stubBroker.registered.at(-1).workspaceRoot, resolve(repo));
+
+      const waited = await pair2.client.callTool({ name: 'am_wait_reply', arguments: { page_id: pageId } });
+      assert.equal(waited.isError, undefined);
+      assert.equal(waited.structuredContent.status, 'received');
+
+      // am_list_pages({ project_dir }) includes unindexed workspace pages
+      const unindexedRepo = join(base, 'repo-unindexed');
+      const unindexedSession = join(unindexedRepo, '.answer-me-with-html', '2026-12-20-manual');
+      mkdirSync(join(unindexedRepo, '.git'), { recursive: true });
+      mkdirSync(unindexedSession, { recursive: true });
+      const manualFile = join(unindexedSession, '01-manual.html');
+      writeFileSync(manualFile, '<!doctype html><html><head><title>Manual WS Page</title></head><body>Hi</body></html>');
+      const listedWithProject = await pair2.client.callTool({
+        name: 'am_list_pages',
+        arguments: { project_dir: unindexedRepo },
+      });
+      assert.equal(listedWithProject.isError, undefined);
+      assert.ok(listedWithProject.structuredContent.pages.some((p) => p.filePath === resolve(manualFile)));
+
+      // draft_path inside a repo auto-detects workspaceRoot even when cwd is outside and project_dir is omitted
+      const draftFile = join(unindexedRepo, 'docs', 'spec.md');
+      mkdirSync(dirname(draftFile), { recursive: true });
+      writeFileSync(draftFile, '---\ntitle: Draft Path Spec\nstyle: off\n---\n\n## Intro\n\nAuto-detected.\n');
+      const fromDraftPath = await pair2.client.callTool({
+        name: 'am_render',
+        arguments: { draft_path: draftFile, session: 'draft-detect', file: 'spec' },
+      });
+      assert.equal(fromDraftPath.isError, undefined);
+      assert.equal(fromDraftPath.structuredContent.workspaceRoot, resolve(unindexedRepo));
+      assert.ok(fromDraftPath.structuredContent.filePath.startsWith(resolve(unindexedRepo, '.answer-me-with-html')));
+    } finally {
+      await pair2.close();
+    }
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('workspace mode: MCP roots detection caches listRoots and falls back gracefully on error or timeout', async () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'workspace' }));
+    const env = makeIsolatedEnv(home);
+    const outsideDir = join(base, 'outside-roots');
+    const repo = join(base, 'repo-roots');
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src', 'demo.js'), 'export const rootHit = true;\n');
+
+    // 1. Valid MCP roots response resolves workspaceRoot & codeDir, cached across renders
+    let rootsCalls = 0;
+    const rootsPair = await connectPair({
+      home,
+      env,
+      cwd: outsideDir,
+      capabilities: { roots: {} },
+      setupClient: (client) => {
+        client.setRequestHandler(ListRootsRequestSchema, async () => {
+          rootsCalls += 1;
+          return { roots: [{ uri: pathToFileURL(repo).href, name: 'repo-roots' }] };
+        });
+      },
+    });
+    try {
+      const draft = `---\ntitle: Roots Code\nstyle: off\n---\n\n## Code\n\n\`\`\`js src=src/demo.js\n\`\`\`\n`;
+      const r1 = await rootsPair.client.callTool({ name: 'am_render', arguments: { draft, session: 'roots', file: 'first' } });
+      assert.equal(r1.isError, undefined);
+      assert.ok(r1.structuredContent.filePath.startsWith(resolve(repo, '.answer-me-with-html')));
+      assert.ok(r1.structuredContent.html.includes('export const rootHit = true;'));
+      const r2 = await rootsPair.client.callTool({ name: 'am_render', arguments: { draft, file: 'second' } });
+      assert.equal(r2.isError, undefined);
+      assert.equal(rootsCalls, 1);
+    } finally {
+      await rootsPair.close();
+    }
+
+    // 2. Rejected listRoots falls back cleanly to global pages/
+    const errPair = await connectPair({
+      home,
+      env,
+      cwd: outsideDir,
+      capabilities: { roots: {} },
+      setupClient: (client) => {
+        client.setRequestHandler(ListRootsRequestSchema, async () => {
+          throw new Error('roots_unavailable');
+        });
+      },
+    });
+    try {
+      const r = await errPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+      assert.equal(r.isError, undefined);
+      assert.ok(r.structuredContent.filePath.startsWith(join(home, 'pages')));
+      assert.equal(r.structuredContent.scope, 'global');
+    } finally {
+      await errPair.close();
+    }
+
+    // 3. Hung listRoots (>500ms) times out gracefully and falls back to global pages/
+    let releaseHang;
+    const hangPair = await connectPair({
+      home,
+      env,
+      cwd: outsideDir,
+      capabilities: { roots: {} },
+      setupClient: (client) => {
+        client.setRequestHandler(ListRootsRequestSchema, () => new Promise((res) => { releaseHang = res; }));
+      },
+    });
+    try {
+      const started = Date.now();
+      const r = await hangPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+      const elapsed = Date.now() - started;
+      assert.equal(r.isError, undefined);
+      assert.ok(r.structuredContent.filePath.startsWith(join(home, 'pages')));
+      assert.ok(elapsed < 3000, `expected quick timeout fallback, took ${elapsed}ms`);
+    } finally {
+      releaseHang?.({ roots: [] });
+      await hangPair.close();
+    }
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('workspace mode: cross-repo duplicate pageId disambiguation via filePath and global storage toggle', async () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'workspace' }));
+    const env = makeIsolatedEnv(home);
+    const outsideDir = join(base, 'outside-multi');
+    const repoA = join(base, 'RepoA');
+    const repoB = join(base, 'RepoB');
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(join(repoA, '.git'), { recursive: true });
+    mkdirSync(join(repoB, '.git'), { recursive: true });
+
+    const pair = await connectPair({ home, env, cwd: outsideDir });
+    let pageId;
+    let fileA;
+    let fileB;
+    try {
+      const draftA = `---\ntitle: Repo A Setup\nstyle: off\n---\n\n## Intro\n\nAlpha repo.\n`;
+      const draftB = `---\ntitle: Repo B Setup\nstyle: off\n---\n\n## Intro\n\nBeta repo.\n`;
+      const resA = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: draftA, project_dir: repoA, session: 'setup', file: 'overview' },
+      });
+      const resB = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: draftB, project_dir: repoB, session: 'setup', file: 'overview' },
+      });
+      assert.equal(resA.isError, undefined);
+      assert.equal(resB.isError, undefined);
+      pageId = resA.structuredContent.pageId;
+      assert.equal(resB.structuredContent.pageId, pageId);
+      fileA = resA.structuredContent.filePath;
+      fileB = resB.structuredContent.filePath;
+      assert.notEqual(fileA, fileB);
+
+      // Save state specifically for Repo A via filePath even though Repo B was rendered more recently
+      const saveA = await pair.client.callTool({
+        name: 'am_app_save_state',
+        arguments: {
+          pageId,
+          filePath: fileA,
+          patch: { reply: { comments: { A: 'Repo A note' } } },
+        },
+      });
+      assert.equal(saveA.isError, undefined);
+
+      const getA = await pair.client.callTool({ name: 'am_app_get_page', arguments: { pageId, filePath: fileA } });
+      const getB = await pair.client.callTool({ name: 'am_app_get_page', arguments: { pageId, filePath: fileB } });
+      assert.equal(getA.structuredContent.state.reply.comments.A, 'Repo A note');
+      assert.equal(getA.structuredContent.workspaceRoot, resolve(repoA));
+      assert.deepEqual(getB.structuredContent.state, {});
+      assert.equal(getB.structuredContent.workspaceRoot, resolve(repoB));
+
+      // am_app_open_browser passes filePath-disambiguated workspaceRoot to broker.registerPage
+      const openA = await pair.client.callTool({
+        name: 'am_app_open_browser',
+        arguments: { pageId, filePath: fileA },
+      });
+      assert.equal(openA.isError, undefined);
+      assert.equal(pair.broker.registered.at(-1).filePath, fileA);
+      assert.equal(pair.broker.registered.at(-1).workspaceRoot, resolve(repoA));
+
+      // am_list_pages shows both with distinct workspaceName labels
+      const listed = await pair.client.callTool({ name: 'am_list_pages', arguments: {} });
+      const names = listed.structuredContent.pages.map((p) => p.workspaceName);
+      assert.ok(names.includes('RepoA'));
+      assert.ok(names.includes('RepoB'));
+      const listText = listed.content[0].text;
+      assert.match(listText, /RepoA/);
+      assert.match(listText, /RepoB/);
+    } finally {
+      await pair.close();
+    }
+
+    // Switching storage: 'global' writes flat pages inside a git repo while workspace pages stay readable
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'global' }));
+    const globalPair = await connectPair({ home, env, cwd: repoA });
+    try {
+      const globalRender = await globalPair.client.callTool({ name: 'am_render', arguments: { draft: VALID_DRAFT } });
+      assert.equal(globalRender.isError, undefined);
+      assert.ok(globalRender.structuredContent.filePath.startsWith(join(home, 'pages')));
+      assert.equal(globalRender.structuredContent.scope, 'global');
+
+      const listed = await globalPair.client.callTool({ name: 'am_list_pages', arguments: {} });
+      assert.ok(listed.structuredContent.pages.some((p) => p.filePath === fileA));
+      assert.ok(listed.structuredContent.pages.some((p) => p.filePath === globalRender.structuredContent.filePath));
+
+      const oldWsPage = await globalPair.client.callTool({ name: 'am_app_get_page', arguments: { pageId, filePath: fileA } });
+      assert.equal(oldWsPage.isError, undefined);
+      assert.ok(oldWsPage.structuredContent.html.includes('Alpha repo.'));
+    } finally {
+      await globalPair.close();
     }
   } finally {
     cleanupHome(base);

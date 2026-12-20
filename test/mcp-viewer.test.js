@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { buildViewerHtml } from '../src/mcp-viewer/build.js';
 import { createMountScope, extractPageParts, clearMountedPage } from '../src/mcp-viewer/mount.js';
 import { renderBrowserFallback } from '../src/mcp-viewer/fallback.js';
@@ -259,4 +260,281 @@ test('viewer.js: routes !hostCaps?.message to renderBrowserFallback and preserve
   assert.match(viewerCode, /!hostCaps\?\.message/);
   assert.match(viewerCode, /am_app_open_browser/);
   assert.match(viewerCode, /runPageRuntime\(scope,\s*features\)/);
+});
+
+async function mountBundledViewer({ hostCapabilities = { message: { text: {} } }, onToolCall } = {}) {
+  const html = await buildViewerHtml({ minify: false });
+  const scriptMatch = html.match(/<script>([\s\S]*)<\/script>\s*<\/body>/i);
+  assert.ok(scriptMatch, 'bundled viewer script block present');
+
+  const makeEl = (tag, id = '') => {
+    const listeners = {};
+    const attrs = {};
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      hidden: false,
+      className: '',
+      type: '',
+      textContent: '',
+      value: '',
+      style: { cssText: '', height: '', setProperty() {}, removeProperty() {}, getPropertyValue: () => '' },
+      classList: { contains: () => false, add() {}, remove() {} },
+      attributes: [],
+      children,
+      get childNodes() { return children; },
+      append(...nodes) { children.push(...nodes); },
+      appendChild(node) { children.push(node); return node; },
+      replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; },
+      removeAttribute(k) { delete attrs[k]; },
+      getBoundingClientRect() { return { width: 800, height: 600 }; },
+      addEventListener(type, fn) { (listeners[type] ??= []).push(fn); },
+      removeEventListener(type, fn) {
+        if (!listeners[type]) return;
+        listeners[type] = listeners[type].filter((f) => f !== fn);
+      },
+      dispatchEvent(ev) {
+        for (const fn of [...(listeners[ev.type] ?? [])]) fn(ev);
+      },
+      click() {
+        for (const fn of [...(listeners.click ?? [])]) fn({ target: el });
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          if (sel === 'button' && n.tagName === 'BUTTON') out.push(n);
+          if (sel === 'span' && n.tagName === 'SPAN') out.push(n);
+          for (const c of n.children ?? []) walk(c);
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] ?? null;
+      },
+      closest() { return null; },
+    };
+    return el;
+  };
+
+  const elements = {
+    'am-mount': makeEl('div', 'am-mount'),
+    'am-page-style': makeEl('style', 'am-page-style'),
+    'am-viewer-status': makeEl('div', 'am-viewer-status'),
+    'am-viewer-empty': makeEl('div', 'am-viewer-empty'),
+  };
+  const docEl = makeEl('html');
+  const doc = {
+    title: 'Viewer',
+    documentElement: docEl,
+    head: makeEl('head'),
+    body: makeEl('body'),
+    getElementById: (id) => elements[id] ?? null,
+    createElement: (tag) => makeEl(tag),
+    importNode: (node) => node,
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { doc.body.addEventListener(type, fn); },
+  };
+
+  const toolCalls = [];
+  let initializedDone;
+  const ready = new Promise((res) => { initializedDone = res; });
+  const winListeners = {};
+  const win = {
+    document: doc,
+    innerWidth: 800,
+    addEventListener(type, fn) { (winListeners[type] ??= []).push(fn); },
+    removeEventListener(type, fn) {
+      if (winListeners[type]) winListeners[type] = winListeners[type].filter((f) => f !== fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(winListeners[ev.type] ?? [])]) fn(ev);
+    },
+    parent: {
+      postMessage(msg) {
+        const emit = (payload) => {
+          queueMicrotask(() => {
+            for (const fn of [...(winListeners.message ?? [])]) fn({ data: payload, source: win.parent });
+          });
+        };
+        if (msg?.method === 'ui/initialize') {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: '2026-01-26',
+              hostInfo: { name: 'test-host', version: '1.0.0' },
+              hostCapabilities,
+              hostContext: {},
+            },
+          });
+        } else if (msg?.method === 'ui/notifications/initialized') {
+          initializedDone();
+        } else if (msg?.method === 'tools/call') {
+          toolCalls.push(JSON.parse(JSON.stringify({ name: msg.params.name, arguments: msg.params.arguments })));
+          Promise.resolve(onToolCall?.(msg.params)).then((result) => {
+            emit({ jsonrpc: '2.0', id: msg.id, result: result ?? { content: [], structuredContent: {} } });
+          });
+        }
+      },
+    },
+  };
+  win.window = win;
+
+  class FakeDOMParser {
+    parseFromString() {
+      return {
+        documentElement: { attributes: [{ name: 'data-mode', value: 'light' }] },
+        head: { querySelectorAll: () => [] },
+        body: { childNodes: [makeEl('main')] },
+        title: 'Mounted Test Page',
+      };
+    }
+  }
+  class FakeObserver { observe() {} disconnect() {} }
+
+  const context = {
+    window: win,
+    document: doc,
+    DOMParser: FakeDOMParser,
+    ResizeObserver: FakeObserver,
+    MutationObserver: FakeObserver,
+    IntersectionObserver: FakeObserver,
+    AbortController,
+    AbortSignal,
+    Proxy,
+    structuredClone,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (fn) => setTimeout(() => fn(0), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    console: { ...console, debug() {} },
+    navigator: {},
+    URL,
+  };
+  runInNewContext(scriptMatch[1], context);
+  await Promise.race([
+    ready,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('viewer initialize timeout')), 2000)),
+  ]);
+
+  const sendToolResult = async (structuredContent) => {
+    for (const fn of [...(winListeners.message ?? [])]) {
+      fn({
+        data: {
+          jsonrpc: '2.0',
+          method: 'ui/notifications/tool-result',
+          params: { content: [], structuredContent },
+        },
+        source: win.parent,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  };
+
+  return { win, elements, toolCalls, sendToolResult };
+}
+
+test('viewer.js: empty-state picker displays workspaceName metadata and propagates filePath across get_page, save_state, and open_browser', async () => {
+  const filePath = '/tmp/RepoA/.answer-me-with-html/2026-12-20-setup/01-overview.html';
+  const pageId = '2026-12-20-setup/01-overview';
+
+  // 1. Interactive host: empty picker -> am_app_get_page -> mountPage -> am_app_save_state
+  const interactive = await mountBundledViewer({
+    hostCapabilities: { message: { text: {} } },
+    onToolCall: ({ name, arguments: args }) => {
+      if (name === 'am_app_get_page') {
+        return {
+          content: [{ type: 'text', text: 'Overview' }],
+          structuredContent: {
+            pageId: args.pageId,
+            filePath: args.filePath,
+            title: 'RepoA Overview',
+            html: '<!doctype html><html><head></head><body><main>Hi</main></body></html>',
+            state: {},
+          },
+        };
+      }
+      return { content: [], structuredContent: {} };
+    },
+  });
+
+  await interactive.sendToolResult({
+    empty: true,
+    recentPages: [{
+      pageId,
+      title: 'RepoA Overview',
+      fileName: '01-overview.html',
+      filePath,
+      session: '2026-12-20-setup',
+      workspaceName: 'RepoA',
+    }],
+  });
+
+  const emptyEl = interactive.elements['am-viewer-empty'];
+  const metaSpan = emptyEl.querySelector('span');
+  assert.equal(metaSpan?.textContent, 'RepoA · 2026-12-20-setup');
+
+  const pickBtn = emptyEl.querySelector('button');
+  assert.ok(pickBtn);
+  pickBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.deepEqual(interactive.toolCalls[0], {
+    name: 'am_app_get_page',
+    arguments: { pageId, filePath },
+  });
+
+  await interactive.win.__amMcp.saveState({ reply: { comments: { A: 'Note' } } });
+  assert.deepEqual(interactive.toolCalls[1], {
+    name: 'am_app_save_state',
+    arguments: { pageId, filePath, patch: { reply: { comments: { A: 'Note' } } } },
+  });
+
+  // 2. needsFetch on interactive host forwards filePath to am_app_get_page
+  await interactive.sendToolResult({
+    pageId,
+    filePath,
+    needsFetch: true,
+  });
+  assert.deepEqual(interactive.toolCalls[2], {
+    name: 'am_app_get_page',
+    arguments: { pageId, filePath },
+  });
+
+  // 3. Fallback host (no message capability): mountPage passes filePath to am_app_open_browser
+  const fallback = await mountBundledViewer({
+    hostCapabilities: {},
+    onToolCall: () => ({
+      content: [],
+      structuredContent: { opened: true, brokerUrl: 'http://127.0.0.1:4321/p/tok/01-overview.html' },
+    }),
+  });
+  await fallback.sendToolResult({
+    pageId,
+    filePath,
+    title: 'RepoA Overview',
+    renderId: 'render-ws-1',
+    autoOpen: true,
+    html: '<!doctype html><html><body><main>Hi</main></body></html>',
+  });
+
+  assert.deepEqual(fallback.toolCalls[0], {
+    name: 'am_app_open_browser',
+    arguments: { pageId, renderId: 'render-ws-1', filePath },
+  });
+
+  const openBtn = fallback.elements['am-mount'].querySelector('button');
+  assert.ok(openBtn);
+  openBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(fallback.toolCalls[1], {
+    name: 'am_app_open_browser',
+    arguments: { pageId, filePath },
+  });
 });
