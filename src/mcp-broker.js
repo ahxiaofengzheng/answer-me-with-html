@@ -240,7 +240,8 @@ export async function startBroker({
   onClose,
 } = {}) {
   const resolvedHome = resolve(home || amHome(env));
-  const paths = brokerPaths(resolvedHome, env);
+  const stateEnv = { ...env, AM_HOME: resolvedHome };
+  const paths = brokerPaths(resolvedHome, stateEnv);
   ensureHome(resolvedHome);
   mkdirSync(paths.runtimeDir, { recursive: true, mode: 0o700 });
   await preparePosixSocket(paths);
@@ -460,7 +461,7 @@ export async function startBroker({
     const html = await readFile(real, 'utf8');
     const version = await pageVersionForFile(real);
     const pageId = normalizePageId(pageRecord.pageId);
-    const state = pageId ? restorableMcpState(readMcpState(pageId, env), version) : undefined;
+    const state = pageId ? restorableMcpState(readMcpState(pageId, stateEnv), version) : undefined;
     const encoded = encodeURIComponent(file);
     const brokerDescriptor = {
       submit: `/m/${token}/${encoded}`,
@@ -531,14 +532,14 @@ export async function startBroker({
       if (Object.hasOwn(patch, key)) part[key] = patch[key];
     }
     if (!Object.keys(part).length) return reply(req, res, 400, 'text/plain; charset=utf-8', 'Nothing to save\n');
-    const prev = readMcpState(pageId, env);
+    const prev = readMcpState(pageId, stateEnv);
     const base = prev && prev.version === version ? prev : {};
     const next = { ...mergeState(base, part), version, file };
     if (Buffer.byteLength(JSON.stringify(next), 'utf8') > MAX_STATE_BYTES) {
       return reply(req, res, 413, 'text/plain; charset=utf-8', 'State too large\n');
     }
     try {
-      const saved = writeMcpState(pageId, next, env);
+      const saved = writeMcpState(pageId, next, stateEnv);
       if (saved?.error) return reply(req, res, 413, 'text/plain; charset=utf-8', `${saved.error}\n`);
     } catch {
       return reply(req, res, 500, 'text/plain; charset=utf-8', 'Cannot save the state\n');
@@ -861,7 +862,8 @@ function spawnBrokerProcess(scriptPath, resolvedHome, env) {
 export async function ensureBroker({ home, env = process.env, scriptPath } = {}) {
   if (!scriptPath) throw new Error('ensureBroker requires scriptPath');
   const resolvedHome = resolve(home || amHome(env));
-  const paths = brokerPaths(resolvedHome, env);
+  const stateEnv = { ...env, AM_HOME: resolvedHome };
+  const paths = brokerPaths(resolvedHome, stateEnv);
   const existing = await probeBroker(paths);
   if (existing) return existing;
 

@@ -588,3 +588,51 @@ test('broker: ensureBroker spawns detached broker via scriptPath and reuses it o
     rmSync(fx.home, { recursive: true, force: true });
   }
 });
+
+test('broker: uses resolved home for mcp-state even when env.AM_HOME points elsewhere', async () => {
+  const fx = makeFixture();
+  const otherHome = mkdtempSync(join(tmpdir(), 'am-broker-other-'));
+  const env = { ...process.env, AM_HOME: otherHome };
+  const broker = await startBroker({ home: fx.home, env, idleMs: 2000 });
+  const client = await connectIpcClient(broker.ipcPath);
+
+  try {
+    client.send({ type: 'register', sessionId: 'sess-home', clientName: 'codex', harness: 'codex', label: 'Home', cwd: fx.home, pid: 6001, pagesDir: fx.pagesDir });
+    await client.nextMessage();
+    client.send({ type: 'register_page', id: 'rp-6', sessionId: 'sess-home', pageId: fx.pageId, filePath: fx.filePath, pagesDir: fx.pagesDir });
+    const { token } = await client.nextMessage();
+
+    const statePatch = {
+      reply: { asks: { q2: { picked: ['B'], touched: true } }, comments: {} },
+    };
+    const putRes = await httpRequest({
+      port: broker.port,
+      path: `/r/${token}/${fx.fileName}`,
+      method: 'PUT',
+      headers: {
+        Origin: 'null',
+        'Sec-Fetch-Dest': 'empty',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(statePatch),
+    });
+    assert.equal(putRes.status, 204);
+
+    assert.equal(existsSync(join(fx.home, 'mcp-state', `${fx.pageId}.json`)), true, 'Expected state under resolved home');
+    assert.equal(existsSync(join(otherHome, 'mcp-state', `${fx.pageId}.json`)), false, 'Must not write state under stale env.AM_HOME');
+
+    const pageRes = await httpRequest({
+      port: broker.port,
+      path: `/p/${token}/${fx.fileName}`,
+      headers: { 'Sec-Fetch-Dest': 'document' },
+    });
+    assert.equal(pageRes.status, 200);
+    const restored = JSON.parse(decodeHtmlAttr(pageRes.body, 'data-am-state'));
+    assert.deepEqual(restored, statePatch);
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(fx.home, { recursive: true, force: true });
+    rmSync(otherHome, { recursive: true, force: true });
+  }
+});
