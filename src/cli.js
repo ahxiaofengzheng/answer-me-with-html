@@ -23,8 +23,10 @@ import { exportMp4, exportWebm, ExportError } from './video/export.js';
 import { exportPage, isHtmlPage } from './export.js';
 import { afterRender, clean, usage, mb, CLEAN } from './housekeeping.js';
 import { runUpdateCheck, pageUpdate } from './update.js';
-import { amHome, pagesDir, readConfig, setConfig, resetConfig, configChoices, CONFIG_KEYS, ConfigError } from './config.js';
+import { amHome, pagesDir, readConfig, setConfig, resetConfig, configChoices, CONFIG_KEYS, ConfigError, resolveStorageMode } from './config.js';
 import { ensureHome, tempHome, checkedTempHome } from './home.js';
+import { resolveWorkspaceRoot, registerWorkspace, workspaceRootFromPagePath } from './workspaces.js';
+import { findPageById } from './mcp-state.js';
 import { hasCommand, isDenied } from './sys.js';
 import { loadMath } from './math-load.js';
 import { replacePanel, PatchError } from './patch.js';
@@ -45,6 +47,7 @@ import {
   slug,
   stamp,
   outputPath,
+  workspaceOutputPath,
   writePage,
   savePage,
   removeEarlier,
@@ -61,9 +64,10 @@ import {
 const USAGE = `Answer me with HTML ${VERSION} — renders a Markdown draft into a single-file HTML explainer page
 
 Usage:
-  am render <file|->  [-o <file>] [--replace <page>] [--no-open] [--theme ${['auto', ...themeNames('page')].join('|')}]
+  am render <file|->  [-o <file>] [--replace <page>] [--session <name>] [--file <name>] [--workspace <dir>]
+                      [--no-open] [--theme ${['auto', ...themeNames('page')].join('|')}]
                       [--template sheet|doc] [--style off|80|strict] [--mode auto|light|dark]
-  am patch  <html> --panel <title> [file|-] [--from file] [--theme …] [--no-open]
+  am patch  <html> --panel <title> [file|-] [--from file] [--workspace <dir>] [--theme …] [--no-open]
                                                   replace one ## panel of an existing page and overwrite that HTML in place
   am video  <file|->  [-o <file>] [--voice auto|elevenlabs|local|cmd|system|off | --audio-map <file.json>]
                       [--mp4] [--webm] [--no-open] [--theme ${['auto', ...themeNames('video')].join('|')}] [--mode light|dark]
@@ -72,7 +76,7 @@ Usage:
                         export a rendered page as an A4 PDF and/or as PNG slices for a chat app (needs Chrome)
   am lint   <file|->  [--style off|80|strict]     run only the STE controlled-writing check
   am config [set <key> <value> | get <key> | reset [key]]  show or change settings
-  am serve  [--port 8765] [--lan | --tailscale | --public-url <origin>] [--secret-file <path>]  serve pages over http on 127.0.0.1 (--lan: on the local network; --tailscale: on your tailnet only); am render then prints a link:
+  am serve  [--port 8765] [--workspace <dir>] [--lan | --tailscale | --public-url <origin>] [--secret-file <path>]  serve pages over http on 127.0.0.1 (--lan: on the local network; --tailscale: on your tailnet only); am render then prints a link:
   am mcp                                          start the stdio MCP server for Antigravity and MCP App hosts
   am clean  [--days 30] [--all] [--dry-run]       delete old pages, videos and saved drafts, and the voice-over cache
   am theme check <name|file.json> [--no-open]     check a theme's colors and contrast, and render specimen pages
@@ -83,8 +87,8 @@ Usage:
 
 - A file argument of - reads from stdin (good for heredoc: am render - <<'EOF' ... EOF).
 - -o names an output file, for example -o page.html; it does not name a folder.
-- Output goes to ~/.answer-me-with-html/pages/ by default (change it with the AM_HOME environment variable).
-- A page with STE, code or ref warnings does not open. Fix the draft and render again with --replace <page>: the earlier page is deleted once the new one is written.
+- Output goes to <project>/.answer-me-with-html/<YYYY-MM-DD-session>/ inside a repository by default, or ~/.answer-me-with-html/pages/ outside one (change with am config set storage global|workspace, or AM_HOME).
+- A page with STE, code or ref warnings does not open. Fix the draft and render again with --replace <page>: in global mode the earlier page is deleted once the new one is written; in workspace mode it overwrites the slot in place.
 - Set auto-open, the default theme and more with am config; --open / --no-open apply to this run only.
 - am patch reads the source draft from the page's hidden #am-source, changes only the ## section that --panel names, and writes the page back to the same path.`;
 
@@ -264,6 +268,9 @@ export async function main(argv, io = {}) {
       options: {
         out: { type: 'string', short: 'o' },
         replace: { type: 'string' },
+        session: { type: 'string' },
+        file: { type: 'string' },
+        workspace: { type: 'string' },
         'no-open': { type: 'boolean' },
         open: { type: 'boolean' },
         theme: { type: 'string' },
@@ -361,30 +368,91 @@ export function oldNodeHint(version = process.version) {
 
 export { shouldOpen };
 
+function isExplicitPathArg(raw) {
+  const s = String(raw);
+  return s.startsWith('/')
+    || s.startsWith('~')
+    || /^[A-Za-z]:/.test(s)
+    || s.includes('\\')
+    || s.startsWith('./')
+    || s.startsWith('../')
+    || s.split('/').length > 2;
+}
+
+function resolveCliReplace(rawReplace, ctx, pages, config, workspaceRoot) {
+  if (isExplicitPathArg(rawReplace) || (rawReplace.endsWith('.html') && !rawReplace.includes('/'))) {
+    return pagePath(rawReplace, ctx, pages, { workspaceRoot });
+  }
+  const found = findPageById(rawReplace, ctx.env, config, { workspaceRoot });
+  if (found) return found.filePath;
+  return pagePath(rawReplace, ctx, pages, { workspaceRoot });
+}
+
 async function cmdRender(src, opts, ctx, baseDir, from) {
   const { fail, print } = ctx;
+  const cwd = ctx.io.cwd ?? process.cwd();
   const config = loadConfig(ctx);
   const pages = pagesDir(ctx.env, config);
-  const replaced = opts.replace === undefined ? null : pagePath(opts.replace, ctx, pages);
+  const storageMode = resolveStorageMode(ctx.env, config);
+  let workspaceRoot = null;
+  if (opts.workspace !== undefined) {
+    const rawWs = String(opts.workspace).trim();
+    workspaceRoot = rawWs ? resolveWorkspaceRoot({ projectDir: rawWs, cwd, env: ctx.env }) : null;
+    if (!workspaceRoot) {
+      fail(`! Workspace "${opts.workspace}" is missing, symlinked, or excluded; using global pages folder`);
+    }
+  } else {
+    workspaceRoot = resolveWorkspaceRoot({ draftPath: from?.file, cwd, env: ctx.env });
+  }
+  const replaced = opts.replace === undefined ? null : resolveCliReplace(opts.replace, ctx, pages, config, workspaceRoot);
   if (replaced === false) {
-    fail(`✗ --replace takes a page that am render wrote (a .html file in ${pages} or ${join(tempHome(), 'pages')})`);
+    fail(`✗ --replace takes a page that am render wrote (a .html file in ${pages}, ${join(tempHome(), 'pages')}, or a workspace <session>/<stem>)`);
     return 2;
   }
+  const replacedWs = replaced ? workspaceRootFromPagePath(replaced, ctx.env) : null;
+  const effectiveCodeDir = workspaceRoot ?? replacedWs?.workspaceRoot ?? cwd;
   const { theme, mode, style } = config.values;
   await loadMath(src);
   let result;
   try {
-    result = renderDoc(src, { theme: opts.theme, template: opts.template, style: opts.style, mode: opts.mode }, { theme, mode, style }, { themes: ctx.themes, baseDir, codeDir: ctx.io.cwd ?? process.cwd(), update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: config.values.scale, resize: config.values.resize });
+    result = renderDoc(src, { theme: opts.theme, template: opts.template, style: opts.style, mode: opts.mode }, { theme, mode, style }, { themes: ctx.themes, baseDir, codeDir: effectiveCodeDir, update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: config.values.scale, resize: config.values.resize });
   } catch (e) {
     return reportDraftError(e, src, from, ctx);
   }
-  const file = outputPath('pages', nameSource(result.meta), opts, ctx, pages);
-  if (!file) return 2;
-  const written = emit(result, file, ctx, { fallback: opts.out ? undefined : 'pages', pages, modeFrom: replaced });
+  let written = null;
+  let outFile = null;
+  if (opts.out) {
+    outFile = outputPath('pages', nameSource(result.meta), opts, ctx, pages);
+    if (!outFile) return 2;
+    written = emit(result, outFile, ctx, { pages, modeFrom: replaced });
+  } else if (replacedWs) {
+    written = emit(result, replaced, ctx, { inPlace: true, pages: replacedWs.workspacePagesRoot, modeFrom: replaced });
+  } else if (storageMode === 'workspace' && workspaceRoot) {
+    const wsOut = workspaceOutputPath(workspaceRoot, {
+      title: nameSource(result.meta),
+      file: opts.file ?? result.meta.file,
+      session: opts.session ?? result.meta.session,
+      env: ctx.env,
+      fail,
+      date: ctx.io.now ? new Date(ctx.io.now()) : undefined,
+    });
+    if (wsOut) {
+      written = emit(result, wsOut.filePath, ctx, { pages: wsOut.workspacePagesRoot, modeFrom: replaced });
+    } else {
+      fail('! Workspace pages folder unavailable; falling back to global pages folder');
+      outFile = outputPath('pages', nameSource(result.meta), opts, ctx, pages);
+      if (!outFile) return 2;
+      written = emit(result, outFile, ctx, { fallback: 'pages', pages, modeFrom: replaced });
+    }
+  } else {
+    outFile = outputPath('pages', nameSource(result.meta), opts, ctx, pages);
+    if (!outFile) return 2;
+    written = emit(result, outFile, ctx, { fallback: 'pages', pages, modeFrom: replaced });
+  }
   if (!written) return 1;
-  if (opts.out && !extname(file)) print('! -o names a file without an extension; use .html for an HTML page');
+  if (opts.out && !extname(outFile)) print('! -o names a file without an extension; use .html for an HTML page');
   // Delete the earlier attempt only now: a render that fails above keeps it.
-  if (replaced && replaced !== resolve(written)) removeEarlier(replaced, ctx);
+  if (!replacedWs && replaced && resolve(replaced) !== resolve(written)) removeEarlier(replaced, ctx);
   keepDraft(result, src, from, ctx);
   // A page with STE, code, ref or math warnings is likely to be rendered again, so it opens only when --open asks for it.
   const held = !opts.open && hasRetryWarnings(result) && shouldOpen(opts, ctx.env, config.values);
@@ -612,6 +680,11 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
   }
   const config = loadConfig(ctx);
   const pages = pagesDir(ctx.env, config);
+  const fileWs = workspaceRootFromPagePath(file, ctx.env);
+  const explicitWs = opts.workspace !== undefined && String(opts.workspace).trim()
+    ? resolveWorkspaceRoot({ projectDir: opts.workspace, cwd, env: ctx.env })
+    : null;
+  const patchCodeDir = fileWs?.workspaceRoot ?? explicitWs ?? cwd;
   const { theme, mode, style } = config.values;
   // Keep the original page's template, theme, mode and STE strictness (it may have been made with --theme / --style etc.); this command's arguments win.
   // Video pages must go through renderVideo, not renderDoc.
@@ -637,7 +710,7 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
       // Video pages also keep the original page's theme, mode and STE strictness (e.g. 3b1b / --style off); this command's arguments win.
       result = await buildVideo(patched, voice, { ...opts, theme: overrides.theme, mode: overrides.mode, style: overrides.style, previousLanguage: page.lang }, config, ctx);
     } else {
-      result = renderDoc(patched, overrides, { theme, mode, style }, { themes: ctx.themes, previousLanguage: page.lang, baseDir: cwd, codeDir: cwd, knownImages: readEmbeddedImages(html), knownCode: readEmbeddedCode(html), update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: page.scale, resize: page.resize });
+      result = renderDoc(patched, overrides, { theme, mode, style }, { themes: ctx.themes, previousLanguage: page.lang, baseDir: cwd, codeDir: patchCodeDir, knownImages: readEmbeddedImages(html), knownCode: readEmbeddedCode(html), update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: page.scale, resize: page.resize });
     }
   } catch (e) {
     if (e instanceof TtsError) {
@@ -646,7 +719,7 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
     }
     return reportError(e, fail);
   }
-  if (!emit(result, file, ctx, { note: video ? ' (an MP4 or WebM with the same name is not updated; run am video --mp4 or --webm again if you need it)' : '', inPlace: true, pages })) return 1;
+  if (!emit(result, file, ctx, { note: video ? ' (an MP4 or WebM with the same name is not updated; run am video --mp4 or --webm again if you need it)' : '', inPlace: true, pages: fileWs ? fileWs.workspacePagesRoot : pages })) return 1;
   return finish(file, opts, config, ctx);
 }
 
@@ -797,10 +870,12 @@ function emit(result, file, ctx, { note = '', fallback, inPlace, pages, modeFrom
   const { print, env } = ctx;
   const saved = savePage(result.html, file, { fallback, inPlace, pages, modeFrom }, ctx);
   if (!saved) return null;
+  const savedWs = workspaceRootFromPagePath(saved.file, env);
+  if (savedWs) registerWorkspace(savedWs.workspaceRoot, env);
   print(`✓ ${saved.file}`);
   if (saved.notice) print(saved.notice);
-  // With am serve running, a page inside the data directory also gets an http link.
-  const link = serveLink(amHome(env), saved.file, pages);
+  // With am serve running, a page inside the data directory or a workspace session also gets an http link.
+  const link = serveLink(amHome(env), saved.file, pages, { env });
   if (link) print(`  link: ${link}`);
   print(`  ${summaryLine(result)}${note}`);
   // The code the page now holds, so the user can check it before sharing the page.
@@ -871,10 +946,21 @@ function cmdServe(opts, { print, fail, env, io }) {
     fail('✗ --tailscale cannot be combined with --lan or --public-url');
     return 2;
   }
+  const cwd = io?.cwd ?? process.cwd();
+  let workspaceDirs = [];
+  if (opts.workspace !== undefined) {
+    const raw = String(opts.workspace).trim();
+    const resolved = raw ? resolveWorkspaceRoot({ projectDir: raw, cwd, env }) : null;
+    if (!resolved) {
+      fail(`✗ --workspace must be an existing non-excluded project directory: ${opts.workspace || '(empty)'}`);
+      return 2;
+    }
+    workspaceDirs = [resolved];
+  }
   const port = opts.port === undefined ? DEFAULT_PORT : Number(opts.port);
-  const secretFile = opts['secret-file'] === undefined ? undefined : resolve(io?.cwd ?? process.cwd(), opts['secret-file']);
+  const secretFile = opts['secret-file'] === undefined ? undefined : resolve(cwd, opts['secret-file']);
   const pages = pagesDir(env, readConfig(env));
-  return runServe({ home: amHome(env), port, lan: !!opts.lan, tailscale: !!opts.tailscale, publicUrl: opts['public-url'], secretFile, pagesDir: pages, print, fail });
+  return runServe({ home: amHome(env), port, lan: !!opts.lan, tailscale: !!opts.tailscale, publicUrl: opts['public-url'], secretFile, pagesDir: pages, workspaceDirs, env, cwd, print, fail });
 }
 
 function cmdLint(src, opts, { print, fail }) {

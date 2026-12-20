@@ -16,15 +16,30 @@ import { join, resolve, dirname, basename } from 'node:path';
 import { ensureHome } from './home.js';
 import { withoutUpdateNotice } from './render.js';
 import {
+  resolveWorkspaceRoot,
+  workspaceKey,
+  workspaceForKey,
+  workspaceRootFromPagePath,
+  isExcludedWorkspaceRoot,
+} from './workspaces.js';
+import {
   HOST,
   SANDBOX,
   HEADERS,
   LOOPBACK_HOST,
   MAX_STATE_BYTES,
   STATE_KEYS,
+  WORKSPACE_PAGE_PREFIX,
+  WORKSPACE_EVENTS_PREFIX,
+  WORKSPACE_SAVE_PREFIX,
+  wsTokenScope,
+  validWsKey,
+  validSegment,
   pageToken,
   pageLink,
   eventLink,
+  workspacePageLink,
+  workspaceEventLink,
   validFileName,
   tokenMatches,
   hostAllowed,
@@ -32,7 +47,9 @@ import {
   notFound,
   readJsonBody,
   resolvePage,
+  resolveWorkspacePage,
   pageVersion,
+  pageVersionForFile,
   readServeState,
   writeServeState,
   restorable,
@@ -40,7 +57,24 @@ import {
   liveStreams,
 } from './serve-core.js';
 
-export { SANDBOX, MAX_STATE_BYTES, pageToken, pageLink, eventLink, validFileName, withLiveReload };
+export {
+  SANDBOX,
+  MAX_STATE_BYTES,
+  pageToken,
+  pageLink,
+  eventLink,
+  validFileName,
+  withLiveReload,
+  WORKSPACE_PAGE_PREFIX,
+  WORKSPACE_EVENTS_PREFIX,
+  WORKSPACE_SAVE_PREFIX,
+  wsTokenScope,
+  validWsKey,
+  validSegment,
+  workspacePageLink,
+  workspaceEventLink,
+  resolveWorkspacePage,
+};
 
 export const DEFAULT_PORT = 8765;
 const LAN_BIND = '0.0.0.0';
@@ -49,6 +83,7 @@ const PREFIX = Object.freeze({ p: 'pages', v: 'videos' });
 const EVENTS = 'e';
 // The reply state of a page in pages/: /r/<token>/<file>, PUT to save, OPTIONS for the preflight.
 const SAVE = 'r';
+const samePath = (a, b) => (process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b));
 
 // Which private range an address is in, most likely a person's own LAN first. Docker's bridge (172.17.0.1) sits in
 // 172.16/12, so it ranks behind a 192.168/16 or 10/8 address.
@@ -198,25 +233,39 @@ export function readServeInfo(home) {
     const info = JSON.parse(readFileSync(infoPath(home), 'utf8'));
     const validBase = info?.baseUrl === undefined
       || (typeof info.baseUrl === 'string' && publicUrlOrigin(info.baseUrl) === info.baseUrl);
+    const validWorkspaces = info?.workspaces === undefined
+      || (Array.isArray(info.workspaces) && info.workspaces.every((w) => typeof w === 'string' && w.trim().length > 0));
     const ok = info && Number.isInteger(info.port) && typeof info.secret === 'string' && info.secret.length > 0
-      && Number.isFinite(info.startedAt) && !bootedBefore(info.startedAt) && alive(info.pid) && validBase;
+      && Number.isFinite(info.startedAt) && !bootedBefore(info.startedAt) && alive(info.pid) && validBase && validWorkspaces;
     // host: where the server listens, when that is not loopback (--tailscale); older files have none.
     const host = isIP(info.host) ? info.host : undefined;
-    return ok ? { pid: info.pid, port: info.port, secret: info.secret, baseUrl: info.baseUrl, host } : null;
+    return ok ? {
+      pid: info.pid,
+      port: info.port,
+      secret: info.secret,
+      baseUrl: info.baseUrl,
+      host,
+      ...(Array.isArray(info.workspaces) ? { workspaces: info.workspaces } : {}),
+    } : null;
   } catch {
     return null;
   }
 }
 
 // The link for a file just written by render / patch / video, or null. It never throws: a link problem must not break a render.
-export function serveLink(home, file, pages = resolve(home, 'pages')) {
+export function serveLink(home, file, pages = resolve(home, 'pages'), { env = process.env } = {}) {
   try {
     const info = readServeInfo(home);
     if (!info) return null;
     const path = resolve(file);
-    const dir = [['pages', resolve(pages)], ['videos', resolve(home, 'videos')]].find(([, root]) => dirname(path) === root)?.[0];
+    const dir = [['pages', resolve(pages)], ['videos', resolve(home, 'videos')]].find(([, root]) => samePath(dirname(path), root))?.[0];
     const name = basename(path);
-    return dir && validFileName(name) ? pageLink(info, dir, name) : null;
+    if (dir && validFileName(name)) return pageLink(info, dir, name);
+
+    const ws = workspaceRootFromPagePath(path, env);
+    if (!ws || !validSegment(ws.session) || !validFileName(ws.fileName)) return null;
+    if (Array.isArray(info.workspaces) && !info.workspaces.some((w) => samePath(w, ws.workspaceRoot))) return null;
+    return workspacePageLink(info, workspaceKey(ws.workspaceRoot), ws.session, ws.fileName);
   } catch {
     return null;
   }
@@ -246,27 +295,15 @@ function removeInfo(home, secret, port) {
   }
 }
 
-// PUT /r/<token>/<file>: the page's own capability saves its state. OPTIONS answers the preflight a JSON content type triggers.
-async function saveState(req, res, home, secret, file, token, version) {
-  const allow = 'PUT, OPTIONS';
-  const cors = {
-    'Access-Control-Allow-Origin': 'null',
-    'Access-Control-Allow-Methods': allow,
-    'Access-Control-Allow-Headers': 'content-type',
-    'Access-Control-Max-Age': '600',
-  };
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, { ...HEADERS, ...cors, Allow: allow });
-    return res.end();
-  }
-  if (req.method !== 'PUT') {
-    res.setHeader('Allow', allow);
-    return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
-  }
-  // Same request shape as openEvents: a sandboxed page's own fetch arrives with an opaque origin and an empty destination.
-  const { origin, 'sec-fetch-dest': dest } = req.headers;
-  if ((origin !== undefined && origin !== 'null') || (dest !== undefined && dest !== 'empty')) return notFound(req, res);
-  if (!tokenMatches(secret, 'pages', file, token) || version === null) return notFound(req, res);
+const STATE_ALLOW = 'PUT, OPTIONS';
+const stateCors = () => ({
+  'Access-Control-Allow-Origin': 'null',
+  'Access-Control-Allow-Methods': STATE_ALLOW,
+  'Access-Control-Allow-Headers': 'content-type',
+  'Access-Control-Max-Age': '600',
+});
+
+async function persistServeState(req, res, home, token, version, file, cors) {
   const patch = await readJsonBody(req, res, MAX_STATE_BYTES);
   if (!patch) return;
   const part = Object.fromEntries(STATE_KEYS.filter((k) => patch[k] !== undefined).map((k) => [k, patch[k]]));
@@ -288,6 +325,119 @@ async function saveState(req, res, home, secret, file, token, version) {
   return res.end();
 }
 
+// PUT /r/<token>/<file>: the page's own capability saves its state. OPTIONS answers the preflight a JSON content type triggers.
+async function saveState(req, res, home, secret, file, token, version) {
+  const cors = stateCors();
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, { ...HEADERS, ...cors, Allow: STATE_ALLOW });
+    return res.end();
+  }
+  if (req.method !== 'PUT') {
+    res.setHeader('Allow', STATE_ALLOW);
+    return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
+  }
+  // Same request shape as openEvents: a sandboxed page's own fetch arrives with an opaque origin and an empty destination.
+  const { origin, 'sec-fetch-dest': dest } = req.headers;
+  if ((origin !== undefined && origin !== 'null') || (dest !== undefined && dest !== 'empty')) return notFound(req, res);
+  if (!tokenMatches(secret, 'pages', file, token) || version === null) return notFound(req, res);
+  return await persistServeState(req, res, home, token, version, file, cors);
+}
+
+// Handle 6-part workspace capability routes (/wp/, /we/, /wr/), checking token before resolving paths on disk.
+async function handleWorkspaceRoute(req, res, parts, { home, secret, live, workspaceRoots, env, cwd }) {
+  const [, prefix, token, rawWsKey, rawSession, rawFile] = parts;
+  if (![WORKSPACE_PAGE_PREFIX, WORKSPACE_EVENTS_PREFIX, WORKSPACE_SAVE_PREFIX].includes(prefix)) {
+    return notFound(req, res);
+  }
+  let wsKey;
+  let session;
+  let file;
+  try {
+    wsKey = decodeURIComponent(rawWsKey);
+    session = decodeURIComponent(rawSession);
+    file = decodeURIComponent(rawFile);
+  } catch {
+    return notFound(req, res);
+  }
+  if (!token || !validWsKey(wsKey) || !validSegment(session) || !validFileName(file) || file === '.html') {
+    return notFound(req, res);
+  }
+  if (!tokenMatches(secret, wsTokenScope(wsKey, session), file, token)) {
+    return notFound(req, res);
+  }
+
+  const resolveWsRoot = () => {
+    if (workspaceRoots.length > 0) {
+      return workspaceRoots.find((root) => !isExcludedWorkspaceRoot(root, env) && workspaceKey(root) === wsKey) ?? null;
+    }
+    const cwdRoot = resolveWorkspaceRoot({ cwd, env });
+    return workspaceForKey(wsKey, env, cwdRoot ? [cwdRoot] : []);
+  };
+
+  if (prefix === WORKSPACE_SAVE_PREFIX) {
+    const cors = stateCors();
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { ...HEADERS, ...cors, Allow: STATE_ALLOW });
+      return res.end();
+    }
+    if (req.method !== 'PUT') {
+      res.setHeader('Allow', STATE_ALLOW);
+      return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
+    }
+    const { origin, 'sec-fetch-dest': dest } = req.headers;
+    if ((origin !== undefined && origin !== 'null') || (dest !== undefined && dest !== 'empty')) {
+      return notFound(req, res);
+    }
+    const wsRoot = resolveWsRoot();
+    if (!wsRoot) return notFound(req, res);
+    const real = await resolveWorkspacePage(wsRoot, session, file, env);
+    if (!real) return notFound(req, res);
+    const version = await pageVersionForFile(real);
+    if (version === null) return notFound(req, res);
+    return await persistServeState(req, res, home, token, version, file, cors);
+  }
+
+  if (prefix === WORKSPACE_EVENTS_PREFIX) {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET');
+      return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
+    }
+    const { origin, 'sec-fetch-dest': dest } = req.headers;
+    if ((origin !== undefined && origin !== 'null') || (dest !== undefined && dest !== 'empty')) {
+      return notFound(req, res);
+    }
+    const wsRoot = resolveWsRoot();
+    if (!wsRoot) return notFound(req, res);
+    const real = await resolveWorkspacePage(wsRoot, session, file, env);
+    if (!real) return notFound(req, res);
+    return live.openInDir(dirname(real), file, res, {
+      ...HEADERS,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Access-Control-Allow-Origin': 'null',
+    });
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    return reply(req, res, 405, 'text/plain; charset=utf-8', 'Method not allowed\n');
+  }
+  const dest = req.headers['sec-fetch-dest'];
+  if (dest !== undefined && dest !== 'document') return notFound(req, res);
+  const wsRoot = resolveWsRoot();
+  if (!wsRoot) return notFound(req, res);
+  const real = await resolveWorkspacePage(wsRoot, session, file, env);
+  if (!real) return notFound(req, res);
+
+  const html = await readFile(real);
+  const page = LOOPBACK_HOST.test(req.headers.host) ? html.toString('utf8') : withoutUpdateNotice(html.toString('utf8'));
+  const version = await pageVersionForFile(real);
+  const body = withLiveReload(page, workspaceEventLink({ secret }, wsKey, session, file), {
+    save: `/${WORKSPACE_SAVE_PREFIX}/${token}/${encodeURIComponent(wsKey)}/${encodeURIComponent(session)}/${encodeURIComponent(file)}`,
+    state: restorable(readServeState(home, token), version) ?? undefined,
+  });
+  return reply(req, res, 200, 'text/html; charset=utf-8', body);
+}
+
 // The event stream of one page. The page is sandboxed without allow-same-origin, so its EventSource arrives with Origin: null and
 // Sec-Fetch-Dest: empty; any other origin or destination is a 404, like a wrong token. GET only, and the stream carries no page content.
 async function openEvents(req, res, home, file, live, pages = resolve(home, 'pages')) {
@@ -303,12 +453,16 @@ async function openEvents(req, res, home, file, live, pages = resolve(home, 'pag
   return live.open(file, res, { ...HEADERS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Access-Control-Allow-Origin': 'null' });
 }
 
-function handler(home, secret, allowedHosts, live, pages = resolve(home, 'pages')) {
+function handler(home, secret, allowedHosts, live, pages = resolve(home, 'pages'), workspaceContext = {}) {
+  const { workspaceRoots = [], env = process.env, cwd = process.cwd() } = workspaceContext;
   return async (req, res) => {
     try {
       if (!hostAllowed(req.headers.host, allowedHosts)) return notFound(req, res);
       // Split the raw path by hand: URL would resolve dot segments (%2e%2e) before the checks below see them.
       const parts = req.url.split(/[?#]/)[0].split('/');
+      if (parts.length === 6 && parts[0] === '') {
+        return await handleWorkspaceRoute(req, res, parts, { home, secret, live, workspaceRoots, env, cwd });
+      }
       if (parts.length !== 4 || parts[0] !== '') return notFound(req, res);
       const [, prefix, token, raw] = parts;
       let file;
@@ -368,7 +522,22 @@ function listening(port, host = HOST, timeout = 500) {
 
 // Default: loopback only. LAN listening, the Tailscale address and the public link origin are explicit opt-ins.
 // tailscaleStatus and bindHost are test seams: the parsed `tailscale status --json`, and the address to listen on instead of the tailnet one.
-export async function startServer({ home, port = DEFAULT_PORT, lan = false, publicUrl, lanAddresses, secretFile, tailscale = false, tailscaleStatus, bindHost, pagesDir = resolve(home, 'pages') }) {
+export async function startServer({
+  home, port = DEFAULT_PORT, lan = false, publicUrl, lanAddresses, secretFile,
+  tailscale = false, tailscaleStatus, bindHost, pagesDir = resolve(home, 'pages'),
+  workspaceDirs = [], env = process.env, cwd = process.cwd(),
+}) {
+  const resolvedWorkspaces = [];
+  for (const rawDir of workspaceDirs ?? []) {
+    if (!rawDir || typeof rawDir !== 'string' || !rawDir.trim()) {
+      throw new ServeError('--workspace needs a valid project directory path');
+    }
+    const root = resolveWorkspaceRoot({ projectDir: rawDir, cwd, env });
+    if (!root) {
+      throw new ServeError(`--workspace must be an existing non-excluded project directory: ${rawDir}`);
+    }
+    if (!resolvedWorkspaces.some((w) => samePath(w, root))) resolvedWorkspaces.push(root);
+  }
   const addresses = lan ? (lanAddresses ?? lanIPv4Addresses()) : [];
   if (lan && (!addresses.length || addresses.some((address) => isIP(address) !== 4
     || address === LAN_BIND || address.startsWith('127.')))) {
@@ -385,7 +554,7 @@ export async function startServer({ home, port = DEFAULT_PORT, lan = false, publ
   if (tail && !secretFile) ensureHome(home); // the default secret file lives in home, which may not exist yet
   const secret = loadSecret(secretFile ?? (tail ? join(home, 'serve-secret') : undefined));
   const live = liveStreams(home, pagesDir);
-  const server = createServer(handler(home, secret, allowedHosts, live, pagesDir));
+  const server = createServer(handler(home, secret, allowedHosts, live, pagesDir, { workspaceRoots: resolvedWorkspaces, env, cwd }));
   await new Promise((done, fail) => {
     server.once('error', (e) => fail(e.code === 'EADDRINUSE'
       ? new ServeError(`Port ${port} is already in use; pick another with am serve --port <n>`)
@@ -398,7 +567,15 @@ export async function startServer({ home, port = DEFAULT_PORT, lan = false, publ
   if (tail) allowedHosts.push(`${tail.host}:${actual}`); // port 0 is known only now; the handler reads the same array
   const baseUrl = publicOrigin ?? (tail ? new URL(`http://${tail.host}:${actual}`).origin : `http://${lan ? addresses[0] : HOST}:${actual}`);
   try {
-    writeInfo(home, { pid: process.pid, port: actual, secret, startedAt: Date.now(), baseUrl, ...(tail ? { host: listenHost } : {}) });
+    writeInfo(home, {
+      pid: process.pid,
+      port: actual,
+      secret,
+      startedAt: Date.now(),
+      baseUrl,
+      ...(tail ? { host: listenHost } : {}),
+      ...(resolvedWorkspaces.length ? { workspaces: resolvedWorkspaces } : {}),
+    });
   } catch (e) {
     // Do not leave a possibly LAN-exposed listener open if its secret cannot be persisted.
     server.closeAllConnections();
@@ -415,14 +592,14 @@ export async function startServer({ home, port = DEFAULT_PORT, lan = false, publ
     });
     return closed;
   };
-  return { port: actual, secret, close, baseUrl, addresses, lan, tailscale: !!tail, secretPath: tail && !secretFile ? join(home, 'serve-secret') : secretFile };
+  return { port: actual, secret, close, baseUrl, addresses, lan, tailscale: !!tail, workspaces: resolvedWorkspaces, secretPath: tail && !secretFile ? join(home, 'serve-secret') : secretFile };
 }
 
 // am serve: run in the foreground until Ctrl-C / SIGTERM / SIGHUP. Resolves with the exit code.
-export async function runServe({ home, port, lan = false, publicUrl, secretFile, tailscale = false, pagesDir, print, fail }) {
+export async function runServe({ home, port, lan = false, publicUrl, secretFile, tailscale = false, pagesDir, workspaceDirs = [], env = process.env, cwd = process.cwd(), print, fail }) {
   let srv;
   try {
-    srv = await startServer({ home, port, lan, publicUrl, secretFile, tailscale, pagesDir });
+    srv = await startServer({ home, port, lan, publicUrl, secretFile, tailscale, pagesDir, workspaceDirs, env, cwd });
   } catch (e) {
     if (!(e instanceof ServeError)) throw e;
     fail(`✗ ${e.message}`);
@@ -447,6 +624,7 @@ export async function runServe({ home, port, lan = false, publicUrl, secretFile,
       // With --public-url a reverse proxy or tunnel already reaches the server, so the SSH hint would mislead.
       if (!publicUrl) print(`Reaching it from another computer: run ssh -L ${srv.port}:${HOST}:${srv.port} user@host there, then open the links in its browser.`);
     }
+    if (srv.workspaces.length) print(`Workspace scope: ${srv.workspaces.join(', ')}`);
     if (publicUrl) {
       print(`Public link origin: ${srv.baseUrl}`);
       if (srv.baseUrl.startsWith('http://')) print('WARNING: --public-url uses HTTP; links and their capability tokens are not encrypted in transit.');

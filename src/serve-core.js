@@ -10,11 +10,15 @@ import { resolveLanguage } from './language.js';
 import { readPage } from './page.js';
 import { esc } from './svg/text.js';
 import { LIVE_SCRIPT_BODY } from './csp.js';
+import { isExcludedWorkspaceRoot } from './workspaces.js';
 
 export const HOST = '127.0.0.1';
 const TOKEN_LENGTH = 22;
 const PREFIX_OF = Object.freeze({ pages: 'p', videos: 'v' });
 const EVENTS = 'e';
+export const WORKSPACE_PAGE_PREFIX = 'wp';
+export const WORKSPACE_EVENTS_PREFIX = 'we';
+export const WORKSPACE_SAVE_PREFIX = 'wr';
 // Editors and renders replace a file in several steps (src/cli.js writes a temp file and renames it): wait for them to settle.
 const SETTLE_MS = 150;
 // Only loopback names are accepted: an SSH tunnel may map any local port, but a DNS-rebinding page arrives with its own host name.
@@ -53,6 +57,32 @@ export function pageLink({ port, secret, baseUrl }, dir, file) {
 // address, so the stream goes to the same origin). It carries the token of the page link.
 export function eventLink({ secret }, file) {
   return `/${EVENTS}/${pageToken(secret, 'pages', file)}/${encodeURIComponent(file)}`;
+}
+
+/** Build the HMAC token scope string for a workspace session folder. */
+export const wsTokenScope = (wsKey, session) => `ws:${wsKey}/${session}`;
+
+/** Check that a workspace key is a 12-character lowercase hex digest. */
+export function validWsKey(s) {
+  return typeof s === 'string' && /^[a-f0-9]{12}$/.test(s);
+}
+
+/** Check that a path segment (such as a session directory) contains only safe single-segment ASCII characters. */
+export function validSegment(s) {
+  return typeof s === 'string' && !s.includes('..') && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
+}
+
+/** Build the full capability URL for a workspace session HTML page. */
+export function workspacePageLink({ port, secret, baseUrl }, wsKey, session, file) {
+  const origin = baseUrl ?? `http://${HOST}:${port}`;
+  const token = pageToken(secret, wsTokenScope(wsKey, session), file);
+  return `${origin}/${WORKSPACE_PAGE_PREFIX}/${token}/${encodeURIComponent(wsKey)}/${encodeURIComponent(session)}/${encodeURIComponent(file)}`;
+}
+
+/** Build the same-origin live-reload SSE path for a workspace session HTML page. */
+export function workspaceEventLink({ secret }, wsKey, session, file) {
+  const token = pageToken(secret, wsTokenScope(wsKey, session), file);
+  return `/${WORKSPACE_EVENTS_PREFIX}/${token}/${encodeURIComponent(wsKey)}/${encodeURIComponent(session)}/${encodeURIComponent(file)}`;
 }
 
 // A servable file name: one path segment, no traversal, .html only.
@@ -134,6 +164,41 @@ export async function resolvePage(home, dir, file, pages = resolve(home, 'pages'
   }
 }
 
+/** Resolve a regular non-symlink .html file inside <wsRoot>/.answer-me-with-html/<session>/, or return null. */
+export async function resolveWorkspacePage(wsRoot, session, file, env = process.env) {
+  try {
+    if (!wsRoot || typeof wsRoot !== 'string') return null;
+    if (!validSegment(session) || !validFileName(file) || file === '.html') return null;
+    const rootPath = resolve(wsRoot);
+    if (isExcludedWorkspaceRoot(rootPath, env)) return null;
+    const rootStat = await lstat(rootPath);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+    const realRoot = await realpath(rootPath);
+    if (isExcludedWorkspaceRoot(realRoot, env)) return null;
+
+    const wsDirPath = join(realRoot, '.answer-me-with-html');
+    const wsDirStat = await lstat(wsDirPath);
+    if (wsDirStat.isSymbolicLink() || !wsDirStat.isDirectory()) return null;
+    const realWsDir = await realpath(wsDirPath);
+    const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+    if (!realWsDir.startsWith(rootPrefix)) return null;
+
+    const sessionPath = join(realWsDir, session);
+    const sessionStat = await lstat(sessionPath);
+    if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) return null;
+    const realSession = await realpath(sessionPath);
+    if (!realSession.startsWith(realWsDir + sep)) return null;
+
+    const targetPath = join(realSession, file);
+    const targetStat = await lstat(targetPath);
+    if (targetStat.isSymbolicLink() || !targetStat.isFile()) return null;
+    const realFile = await realpath(targetPath);
+    return realFile.startsWith(realSession + sep) ? realFile : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function pageVersionForFile(filePath) {
   try {
     const s = await stat(filePath);
@@ -206,98 +271,147 @@ export function withLiveReload(html, eventPath, serve, broker) {
 // The watcher runs only while a stream is open or opening: the last stream to close closes it and the next stream opens a new one, so
 // a pages/ folder that was removed and made again is watched again (on Linux the old watcher can go quiet there without an error).
 export function liveStreams(home, pages = resolve(home, 'pages')) {
-  const streams = new Map(); // file -> Set of responses
-  const seen = new Map(); // file -> the page's version when it was last compared
-  let watcher = null;
-  let timer = null;
-  let running = false;
-  let again = false;
-  let opening = 0; // streams between startWatching() and being added to streams
-  const stopIfIdle = () => {
-    if (streams.size === 0 && opening === 0) stopWatching();
-  };
-  // null when the page is gone, or in the middle of a replace: the next file event compares it again.
-  const version = (file) => pageVersion(home, file, pages);
-  const compare = async () => {
-    for (const [file, open] of streams) {
-      const now = await version(file);
-      if (now === null || now === seen.get(file)) continue;
-      seen.set(file, now);
-      for (const res of open) if (!res.writableEnded) res.write('event: changed\ndata: changed\n\n');
-    }
-  };
-  const run = async () => {
-    timer = null;
-    if (running) {
-      again = true;
-      return;
-    }
-    running = true;
-    try {
-      do {
-        again = false;
-        await compare();
-      } while (again);
-    } catch {
-      // A page that cannot be read now is compared again on the next event.
-    } finally {
-      running = false;
-    }
-  };
-  const settle = () => {
-    clearTimeout(timer);
-    timer = setTimeout(run, SETTLE_MS);
-  };
-  const startWatching = () => {
-    if (watcher) return;
-    // The folder, not the file: a page replaced by a rename is a new file, and a watch on the old one would go quiet.
-    // Without a watcher (the folder went away) the stream stays open and quiet, and the next stream tries again.
-    try {
-      watcher = watch(pages, settle);
-    } catch {
-      return;
-    }
-    watcher.on('error', stopWatching);
-  };
-  function stopWatching() {
-    clearTimeout(timer);
-    timer = null;
-    watcher?.close();
-    watcher = null;
-  }
-  return {
-    // The headers go out only after the page's version is recorded, so a change right after the stream opens is not missed.
-    async open(file, res, headers) {
-      startWatching();
-      opening += 1;
-      let now;
-      try {
-        now = await version(file);
-      } finally {
-        opening -= 1;
+  const channels = new Map();
+  const normKey = (dir) => (process.platform === 'win32' ? resolve(dir).toLowerCase() : resolve(dir));
+
+  const createChannel = (channelKey, watchDir, versionFn, pruneOnIdle) => {
+    const streams = new Map(); // file -> Set of responses
+    const seen = new Map(); // file -> the page's version when it was last compared
+    let watcher = null;
+    let timer = null;
+    let running = false;
+    let again = false;
+    let opening = 0; // streams between startWatching() and being added to streams
+    const stopWatching = () => {
+      clearTimeout(timer);
+      timer = null;
+      watcher?.close();
+      watcher = null;
+    };
+    const stopIfIdle = () => {
+      if (streams.size === 0 && opening === 0) {
+        stopWatching();
+        if (pruneOnIdle) channels.delete(channelKey);
       }
-      if (res.destroyed) return stopIfIdle();
-      if (!streams.has(file)) {
-        streams.set(file, new Set());
+    };
+    const compare = async () => {
+      for (const [file, open] of streams) {
+        const now = await versionFn(file);
+        if (now === null || now === seen.get(file)) continue;
         seen.set(file, now);
+        for (const res of open) if (!res.writableEnded) res.write('event: changed\ndata: changed\n\n');
       }
-      streams.get(file).add(res);
-      res.on('close', () => {
-        const open = streams.get(file);
-        open?.delete(res);
-        if (open?.size === 0) {
-          streams.delete(file);
-          seen.delete(file);
+    };
+    const run = async () => {
+      timer = null;
+      if (running) {
+        again = true;
+        return;
+      }
+      running = true;
+      try {
+        do {
+          again = false;
+          await compare();
+        } while (again);
+      } catch {
+        // A page that cannot be read now is compared again on the next event.
+      } finally {
+        running = false;
+      }
+    };
+    const settle = () => {
+      clearTimeout(timer);
+      timer = setTimeout(run, SETTLE_MS);
+    };
+    const startWatching = () => {
+      if (watcher) return;
+      // The folder, not the file: a page replaced by a rename is a new file, and a watch on the old one would go quiet.
+      // Without a watcher (the folder went away) the stream stays open and quiet, and the next stream tries again.
+      try {
+        watcher = watch(watchDir, settle);
+      } catch {
+        return;
+      }
+      watcher.on('error', stopWatching);
+    };
+    return {
+      // The headers go out only after the page's version is recorded, so a change right after the stream opens is not missed.
+      async open(file, res, headers) {
+        startWatching();
+        opening += 1;
+        let now;
+        try {
+          now = await versionFn(file);
+        } finally {
+          opening -= 1;
         }
-        stopIfIdle();
-      });
-      res.writeHead(200, headers);
-      res.write(': open\n\n'); // sends the headers now, so the browser sees the stream open
+        if (res.destroyed) return stopIfIdle();
+        if (!streams.has(file)) {
+          streams.set(file, new Set());
+          seen.set(file, now);
+        }
+        streams.get(file).add(res);
+        res.on('close', () => {
+          const open = streams.get(file);
+          open?.delete(res);
+          if (open?.size === 0) {
+            streams.delete(file);
+            seen.delete(file);
+          }
+          stopIfIdle();
+        });
+        res.writeHead(200, headers);
+        res.write(': open\n\n'); // sends the headers now, so the browser sees the stream open
+      },
+      close() {
+        stopWatching();
+        for (const open of streams.values()) for (const res of open) res.end();
+        streams.clear();
+        seen.clear();
+      },
+    };
+  };
+
+  // null when the page is gone, or in the middle of a replace: the next file event compares it again.
+  const defaultKey = 'default';
+  const defaultChannel = createChannel(defaultKey, pages, (file) => pageVersion(home, file, pages), false);
+  channels.set(defaultKey, defaultChannel);
+
+  const dirFileVersion = async (watchDir, file) => {
+    try {
+      const dirStat = await lstat(watchDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+      const root = await realpath(watchDir);
+      const target = join(root, file);
+      const fileStat = await lstat(target);
+      if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
+      const real = await realpath(target);
+      const prefix = root.endsWith(sep) ? root : root + sep;
+      return real.startsWith(prefix) ? pageVersionForFile(real) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  return {
+    open(file, res, headers) {
+      return defaultChannel.open(file, res, headers);
+    },
+    openInDir(dir, file, res, headers) {
+      const resolvedDir = resolve(dir);
+      const key = `dir:${normKey(resolvedDir)}`;
+      let ch = channels.get(key);
+      if (!ch) {
+        ch = createChannel(key, resolvedDir, (f) => dirFileVersion(resolvedDir, f), true);
+        channels.set(key, ch);
+      }
+      return ch.open(file, res, headers);
     },
     close() {
-      stopWatching();
-      for (const open of streams.values()) for (const res of open) res.end();
-      streams.clear();
+      for (const ch of channels.values()) ch.close();
+      channels.clear();
+      channels.set(defaultKey, defaultChannel);
     },
   };
 }

@@ -30,7 +30,7 @@ var init_temml = __esm({
 
 // src/cli.js
 import { parseArgs } from "node:util";
-import { readFileSync as readFileSync13, writeFileSync as writeFileSync10, mkdirSync as mkdirSync7, existsSync as existsSync9, rmSync as rmSync9, statSync as statSync8 } from "node:fs";
+import { readFileSync as readFileSync15, writeFileSync as writeFileSync11, mkdirSync as mkdirSync8, existsSync as existsSync10, rmSync as rmSync10, statSync as statSync9 } from "node:fs";
 
 // src/assets.js
 var VERSION = "0.6.5";
@@ -1862,7 +1862,7 @@ var VIDEO_EXPORT_JS = "// The export engine for the path that has no ffmpeg: the
 var VIDEO_MUX_JS = "// Minimal WebM (Matroska) writer for the export path that has no ffmpeg: the browser encodes the frames (WebCodecs,\n// see src/runtime/video.js) and this module writes the container. One VP8/VP9 video track and an optional Opus audio\n// track. The blocks are buffered, sorted by time and cut into clusters of about a second, so the sound and the\n// picture of a moment sit next to each other in the file. The Segment and the Clusters carry the unknown size, which\n// is how a stream is written: nothing needs to be measured first and nothing is patched afterwards.\n// Plain bytes only (no Buffer, no imports), so the same source runs in Node and inside a page (scripts/inline-assets.mjs\n// turns it into a script for the player page).\nconst APP = 'answer-me-with-html';   // MuxingApp / WritingApp\nconst CLUSTER_MS = 1000;              // how much time one cluster holds\nconst SEEK_PRE_ROLL_NS = 80_000_000;  // what the Opus specification asks for\n\nconst ID = {\n  EBML: [0x1a, 0x45, 0xdf, 0xa3],\n  EBMLVersion: [0x42, 0x86], EBMLReadVersion: [0x42, 0xf7], EBMLMaxIDLength: [0x42, 0xf2], EBMLMaxSizeLength: [0x42, 0xf3],\n  DocType: [0x42, 0x82], DocTypeVersion: [0x42, 0x87], DocTypeReadVersion: [0x42, 0x85],\n  Segment: [0x18, 0x53, 0x80, 0x67], Info: [0x15, 0x49, 0xa9, 0x66], TimecodeScale: [0x2a, 0xd7, 0xb1],\n  MuxingApp: [0x4d, 0x80], WritingApp: [0x57, 0x41], Duration: [0x44, 0x89],\n  Tracks: [0x16, 0x54, 0xae, 0x6b], TrackEntry: [0xae], TrackNumber: [0xd7], TrackUID: [0x73, 0xc5], FlagLacing: [0x9c],\n  CodecID: [0x86], TrackType: [0x83], Video: [0xe0], PixelWidth: [0xb0], PixelHeight: [0xba],\n  Audio: [0xe1], SamplingFrequency: [0xb5], Channels: [0x9f], CodecPrivate: [0x63, 0xa2],\n  CodecDelay: [0x56, 0xaa], SeekPreRoll: [0x56, 0xbb],\n  Cluster: [0x1f, 0x43, 0xb6, 0x75], Timecode: [0xe7], SimpleBlock: [0xa3],\n};\nconst UNKNOWN_SIZE = new Uint8Array([0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);\n\nconst concat = (parts) => {\n  let total = 0;\n  for (const p of parts) total += p.length;\n  const out = new Uint8Array(total);\n  let at = 0;\n  for (const p of parts) { out.set(p, at); at += p.length; }\n  return out;\n};\nconst bytes = (id) => new Uint8Array(id);\nconst text = (s) => new TextEncoder().encode(s);\n\n// Element size as a variable-size integer, in the shortest length that fits; the all-ones value is reserved.\nfunction size(n) {\n  for (let len = 1; len <= 8; len++) {\n    if (len === 8 || n < 2 ** (7 * len) - 1) {\n      const out = new Uint8Array(len);\n      let v = n;\n      for (let i = len - 1; i >= 0; i--) {\n        out[i] = v & 0xff;\n        v = Math.floor(v / 256);\n      }\n      out[0] |= 0x80 >> (len - 1);\n      return out;\n    }\n  }\n}\n\n// Unsigned integer, big endian, as short as it can be (a Matroska integer drops leading zero bytes).\nfunction uint(n) {\n  const out = [];\n  let v = Math.round(n);\n  do {\n    out.unshift(v & 0xff);\n    v = Math.floor(v / 256);\n  } while (v > 0);\n  return new Uint8Array(out);\n}\n\nfunction f64(x) {\n  const out = new Uint8Array(8);\n  new DataView(out.buffer).setFloat64(0, x);\n  return out;\n}\n\nconst elem = (id, payload) => concat([bytes(id), size(payload.length), payload]);\n\n// WebM writer. video: { width, height, codec } with codec 'V_VP9' or 'V_VP8'; audio: null or\n// { channels, codecPrivate, preSkipSamples }. Duration is written up front, so a player knows the length at once.\nclass WebmWriter {\n  constructor({ width, height, durationMs, videoCodec = 'V_VP9', audio = null }) {\n    this.width = width;\n    this.height = height;\n    this.durationMs = durationMs;\n    this.videoCodec = videoCodec;\n    this.audio = audio;\n    this.blocks = [];\n  }\n\n  // track 1 is the picture, track 2 the sound. key marks a key frame; tsUs is the time in microseconds.\n  block({ track, key, tsUs, data }) {\n    this.blocks.push({ track, key: Boolean(key), ms: Math.round(tsUs / 1000), data });\n  }\n\n  count(track) {\n    return this.blocks.reduce((n, b) => n + (b.track === track ? 1 : 0), 0);\n  }\n\n  build() {\n    const parts = [\n      elem(ID.EBML, concat([\n        elem(ID.EBMLVersion, uint(1)),\n        elem(ID.EBMLReadVersion, uint(1)),\n        elem(ID.EBMLMaxIDLength, uint(4)),\n        elem(ID.EBMLMaxSizeLength, uint(8)),\n        elem(ID.DocType, text('webm')),\n        elem(ID.DocTypeVersion, uint(4)),\n        elem(ID.DocTypeReadVersion, uint(2)),\n      ])),\n      concat([bytes(ID.Segment), UNKNOWN_SIZE]),\n      elem(ID.Info, concat([\n        elem(ID.TimecodeScale, uint(1_000_000)),\n        elem(ID.MuxingApp, text(APP)),\n        elem(ID.WritingApp, text(APP)),\n        elem(ID.Duration, f64(this.durationMs)),\n      ])),\n      elem(ID.Tracks, concat([this.#videoTrack(), ...(this.audio ? [this.#audioTrack()] : [])])),\n    ];\n    for (const cluster of this.#clusters()) parts.push(cluster);\n    return concat(parts);\n  }\n\n  #track(num, type, codecId, extra) {\n    return elem(ID.TrackEntry, concat([\n      elem(ID.TrackNumber, uint(num)),\n      elem(ID.TrackUID, uint(num)),\n      elem(ID.FlagLacing, uint(0)),\n      elem(ID.CodecID, text(codecId)),\n      elem(ID.TrackType, uint(type)),\n      ...extra,\n    ]));\n  }\n\n  #videoTrack() {\n    return this.#track(1, 1, this.videoCodec, [\n      elem(ID.Video, concat([elem(ID.PixelWidth, uint(this.width)), elem(ID.PixelHeight, uint(this.height))])),\n    ]);\n  }\n\n  #audioTrack() {\n    const { channels, codecPrivate, preSkipSamples } = this.audio;\n    const extra = [elem(ID.Audio, concat([elem(ID.SamplingFrequency, f64(48000)), elem(ID.Channels, uint(channels))]))];\n    if (codecPrivate) extra.unshift(elem(ID.CodecPrivate, codecPrivate));\n    // The encoder adds pre-skip samples of silence; CodecDelay tells the player to drop them again.\n    extra.push(elem(ID.CodecDelay, uint((preSkipSamples / 48000) * 1e9)), elem(ID.SeekPreRoll, uint(SEEK_PRE_ROLL_NS)));\n    return this.#track(2, 2, 'A_OPUS', extra);\n  }\n\n  #clusters() {\n    const blocks = [...this.blocks].sort((a, b) => a.ms - b.ms || a.track - b.track);\n    const out = [];\n    for (let i = 0; i < blocks.length; ) {\n      const start = blocks[i].ms;\n      const body = [elem(ID.Timecode, uint(start))];\n      while (i < blocks.length && blocks[i].ms - start <= CLUSTER_MS) {\n        body.push(this.#block(blocks[i], start));\n        i++;\n      }\n      out.push(concat([bytes(ID.Cluster), UNKNOWN_SIZE, ...body]));\n    }\n    return out;\n  }\n\n  #block(b, clusterStart) {\n    const head = new Uint8Array(4);\n    head[0] = 0x80 | b.track;                 // the track number as a variable-size integer\n    new DataView(head.buffer).setInt16(1, b.ms - clusterStart);\n    head[3] = b.key ? 0x80 : 0x00;\n    return elem(ID.SimpleBlock, concat([head, b.data]));\n  }\n}\n\nwindow.__amvWebm = { WebmWriter };\n";
 
 // src/cli.js
-import { join as join16, resolve as resolve10, dirname as dirname6, basename as basename7, extname as extname3 } from "node:path";
+import { join as join18, resolve as resolve12, dirname as dirname8, basename as basename9, extname as extname3 } from "node:path";
 import { pathToFileURL as pathToFileURL3 } from "node:url";
 import { spawn as spawn5 } from "node:child_process";
 
@@ -6090,8 +6090,8 @@ function parseExplained(text2, line) {
   return { item, head: item, note: text2.slice(colon + 1).trim(), line };
 }
 function parseSteps(text2, mode = "code") {
-  const parse = mode === "explain" ? parseExplained : parseStep;
-  const steps2 = contentLines(text2).map((l3) => parse(l3.text, l3.line));
+  const parse2 = mode === "explain" ? parseExplained : parseStep;
+  const steps2 = contentLines(text2).map((l3) => parse2(l3.text, l3.line));
   if (!steps2.length) throw new ComponentError(`steps: write at least one step, as ${mode === "explain" ? EXPLAIN_FORM : FORM}`, 1);
   return steps2;
 }
@@ -9093,7 +9093,7 @@ function parseState(text2) {
     else nodes.set(id, { ...prev, before: prev.before || seen.before, after: prev.after || seen.after, tilde: prev.tilde || seen.tilde, ...tildeLine && { tildeLine: prev.tildeLine ?? tildeLine } });
     return id;
   };
-  const resolve11 = (name2, line, mark, side) => {
+  const resolve13 = (name2, line, mark, side) => {
     if (name2 !== "[*]") return add2(name2, name2, "state", line, mark);
     return add2(side === "from" ? INITIAL : FINAL, "[*]", side === "from" ? "initial" : "final", line, mark);
   };
@@ -9108,7 +9108,7 @@ function parseState(text2) {
       if (/[:：]/.test(t)) throw new ComponentError(`state cannot parse "${raw}". Write a transition as A -> B: event`, n);
       const lone = innerMarkMessage("state", [t.trim()], mark, t, "", false);
       if (lone) throw new ComponentError(lone, n);
-      resolve11(t.trim(), n, mark, "from");
+      resolve13(t.trim(), n, mark, "from");
       continue;
     }
     if (mark === "~") throw new ComponentError('state: ~ marks a state, not a transition. To change a transition, remove the old one and add the new one: "- A -> B" then "+ A -> C"', n);
@@ -9121,8 +9121,8 @@ function parseState(text2) {
     if (!from || !to) throw new ComponentError(`state: a transition needs a state on each side of ->; write "${raw}" as A -> B: event`, n);
     const inner = innerMarkMessage("state", [from, to], mark, t, "", true);
     if (inner) throw new ComponentError(inner, n);
-    const fromId = resolve11(from, n, mark, "from");
-    const toId = resolve11(to, n, mark, "to");
+    const fromId = resolve13(from, n, mark, "from");
+    const toId = resolve13(to, n, mark, "to");
     edges.push({ from: fromId, to: toId, label, line: n, ...state && { state } });
   }
   if (!nodes.size) throw new ComponentError("state needs at least one state", 1);
@@ -12841,6 +12841,7 @@ var CONFIG_KEYS = Object.freeze({
   comments_open: { type: "bool", default: false, label: "Open the comment box of every panel on a new page, even when it is empty" },
   colophon: { type: "bool", default: true, label: 'Show the "Generated by Answer me with HTML" line above the page title' },
   pages_dir: { type: "path", default: "", label: "Folder for generated pages (empty: pages/ in the data directory; a relative path is inside the data directory)" },
+  storage: { type: "enum", choices: ["workspace", "global"], default: "workspace", label: "Page storage layout (workspace: <project>/.answer-me-with-html/<session>/; global: ~/.answer-me-with-html/pages)" },
   voice: { type: "enum", choices: VOICES, default: "auto", label: "Video narration voice-over (auto: ElevenLabs if ELEVENLABS_API_KEY is set, otherwise system TTS; local: the local service at AM_TTS_URL; cmd: the command-line TTS in AM_TTS_CMD)" }
 });
 var TRUE = /* @__PURE__ */ new Set(["on", "true", "yes", "1", "\u5F00", "\u5F00\u542F", "\u6253\u5F00"]);
@@ -12858,6 +12859,13 @@ function pagesDir(env = process.env, config = {}) {
 }
 function configPath(env = process.env) {
   return join4(amHome(env), "config.json");
+}
+function resolveStorageMode(env = process.env, config = readConfig(env)) {
+  const pages = config?.values?.pages_dir;
+  if (pages && String(pages).trim()) return "global";
+  if (config?.stored && Object.hasOwn(config.stored, "storage")) return config.values?.storage || "workspace";
+  if (env?.AM_HOME && String(env.AM_HOME).trim()) return "global";
+  return "workspace";
 }
 var defaults = () => Object.fromEntries(Object.entries(CONFIG_KEYS).map(([k, s]) => [k, s.default]));
 function configChoices(key, themes2) {
@@ -13672,7 +13680,7 @@ function commandArgs(template, values) {
   return words3.map((w) => w.replace(/\{(text|text_file|out|lang)\}/g, (_, key) => values[key] ?? `{${key}}`));
 }
 function runCommandTts(program, args, text2, timeoutMs) {
-  return new Promise((resolve11, reject) => {
+  return new Promise((resolve13, reject) => {
     const p = spawn(program, args, { stdio: ["pipe", "ignore", "pipe"], windowsHide: true });
     let err = "";
     let settled = false;
@@ -13681,7 +13689,7 @@ function runCommandTts(program, args, text2, timeoutMs) {
       settled = true;
       clearTimeout(timer);
       if (error) reject(error);
-      else resolve11();
+      else resolve13();
     };
     const timer = setTimeout(() => {
       p.kill("SIGKILL");
@@ -13906,14 +13914,14 @@ function bestVoice(candidates, base) {
 }
 var stripName = (name2) => name2.replace(/\s*[(（].*$/, "");
 function run(cmd, args) {
-  return new Promise((resolve11, reject) => {
+  return new Promise((resolve13, reject) => {
     const p = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"] });
     let err = "";
     p.stderr.on("data", (d) => {
       err += d;
     });
     p.on("error", reject);
-    p.on("close", (code) => code === 0 ? resolve11() : reject(new TtsError(`${cmd} failed (${code}): ${err.slice(0, 200)}`)));
+    p.on("close", (code) => code === 0 ? resolve13() : reject(new TtsError(`${cmd} failed (${code}): ${err.slice(0, 200)}`)));
   });
 }
 function textFile(wavFile, text2) {
@@ -14333,7 +14341,7 @@ function waitForLoad(loaded, timeoutMs = LOAD_TIMEOUT_MS) {
   ]).finally(() => clearTimeout(timer));
 }
 function devtoolsUrl(chrome, timeoutMs = CHROME_START_TIMEOUT_MS) {
-  return new Promise((resolve11, reject) => {
+  return new Promise((resolve13, reject) => {
     let buf = "";
     const fail = (msg) => {
       clearTimeout(timer);
@@ -14349,13 +14357,13 @@ ${tail}` : msg));
       const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
       if (m) {
         clearTimeout(timer);
-        resolve11(m[1]);
+        resolve13(m[1]);
       }
     });
   });
 }
 function connect(url) {
-  return new Promise((resolve11, reject) => {
+  return new Promise((resolve13, reject) => {
     const ws = new WebSocket(url);
     const pending = /* @__PURE__ */ new Map();
     const waiters = /* @__PURE__ */ new Map();
@@ -14373,7 +14381,7 @@ function connect(url) {
         waiters.delete(msg.method);
       }
     });
-    ws.addEventListener("open", () => resolve11({
+    ws.addEventListener("open", () => resolve13({
       send(method, params = {}, sessionId) {
         return new Promise((ok, fail) => {
           const msgId = ++id;
@@ -14466,14 +14474,14 @@ async function exportMp4(htmlFile, mp4File, { wav: wav2, env = process.env, onPr
     });
     ffmpeg.stdin.on("error", () => {
     });
-    const done = new Promise((resolve11, reject) => {
+    const done = new Promise((resolve13, reject) => {
       ffmpeg.on("error", (e) => {
         exited = true;
         reject(new ExportError(`Cannot run ffmpeg: ${e.message}`));
       });
       ffmpeg.on("close", (code) => {
         exited = true;
-        if (code === 0) resolve11();
+        if (code === 0) resolve13();
         else reject(new ExportError(`ffmpeg failed (${code}): ${ffErr.slice(0, 300)}`));
       });
     });
@@ -15003,6 +15011,312 @@ function afterRender({ home, env, config, current, scriptPath, background, now =
   return hints;
 }
 
+// src/workspaces.js
+import {
+  lstatSync as lstatSync5,
+  mkdirSync as mkdirSync5,
+  openSync,
+  closeSync,
+  readFileSync as readFileSync10,
+  realpathSync as realpathSync5,
+  rmSync as rmSync6,
+  statSync as statSync7,
+  writeFileSync as writeFileSync7
+} from "node:fs";
+import { homedir as homedir4, tmpdir as tmpdir4 } from "node:os";
+import { basename as basename5, dirname as dirname4, isAbsolute as isAbsolute6, join as join13, parse, relative as relative4, resolve as resolve7, sep as sep5 } from "node:path";
+import { createHash as createHash3, randomBytes } from "node:crypto";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+var WS_DIR_NAME = ".answer-me-with-html";
+var MAX_WORKSPACES = 50;
+var normalizeForCompare = (p) => process.platform === "win32" ? resolve7(p).toLowerCase() : resolve7(p);
+var samePath2 = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
+function isDir(p) {
+  const info = lstatSync5(p, { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
+}
+function tryRealpath(p) {
+  try {
+    return realpathSync5(p);
+  } catch {
+    return null;
+  }
+}
+function homeCandidates(env = process.env) {
+  return [homedir4(), env?.HOME, env?.USERPROFILE].filter((v) => typeof v === "string" && v.trim() !== "").map((v) => resolve7(v.trim()));
+}
+function buildExcludedSet(env = process.env) {
+  const homes = homeCandidates(env);
+  const temps = [tmpdir4(), env?.TMPDIR, env?.TEMP, env?.TMP, tempHome(env), tempHome()].filter((v) => typeof v === "string" && v.trim() !== "").map((v) => v.trim());
+  const system = [
+    env?.SystemRoot,
+    process.env.SystemRoot,
+    "/usr",
+    "/etc",
+    "/Windows",
+    ...process.platform === "win32" ? ["C:\\Windows"] : []
+  ].filter((v) => typeof v === "string" && v.trim() !== "");
+  const candidates = [
+    ...homes,
+    ...homes.flatMap((h2) => [join13(h2, "Desktop"), join13(h2, "Downloads")]),
+    amHome(env),
+    ...temps,
+    ...system
+  ];
+  const excludedSet = /* @__PURE__ */ new Set();
+  for (const candidate of candidates) {
+    const res = resolve7(candidate);
+    excludedSet.add(normalizeForCompare(res));
+    const real = tryRealpath(res);
+    if (real) excludedSet.add(normalizeForCompare(real));
+  }
+  return excludedSet;
+}
+function isExcludedWithSet(dir, excludedSet) {
+  if (!dir || typeof dir !== "string") return true;
+  const resolved = resolve7(dir);
+  const real = tryRealpath(resolved);
+  for (const form of [resolved, real].filter(Boolean)) {
+    if (samePath2(form, parse(form).root)) return true;
+    if (excludedSet.has(normalizeForCompare(form))) return true;
+  }
+  return false;
+}
+function hasValidWorkspaceSlot(root) {
+  const info = lstatSync5(join13(resolve7(root), WS_DIR_NAME), { throwIfNoEntry: false });
+  return !info || !info.isSymbolicLink() && info.isDirectory();
+}
+function hasExistingWorkspaceSlot(root) {
+  const info = lstatSync5(join13(resolve7(root), WS_DIR_NAME), { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
+}
+function isExcludedWorkspaceRoot(dir, env = process.env) {
+  if (!dir || typeof dir !== "string") return true;
+  return isExcludedWithSet(dir, buildExcludedSet(env));
+}
+function findGitRootRaw(startDir, env = process.env) {
+  let cur = resolve7(startDir);
+  if (!statSync7(cur, { throwIfNoEntry: false })?.isDirectory()) return null;
+  const homes = homeCandidates(env);
+  const excludedSet = buildExcludedSet(env);
+  while (true) {
+    if (isExcludedWithSet(cur, excludedSet) || homes.some((h2) => samePath2(cur, h2))) return null;
+    if (isDir(cur)) {
+      const gitStat = lstatSync5(join13(cur, ".git"), { throwIfNoEntry: false });
+      if (gitStat && (gitStat.isDirectory() || gitStat.isFile())) return cur;
+    }
+    const parent = dirname4(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+function findGitRoot(startDir, env = process.env) {
+  const root = findGitRootRaw(startDir, env);
+  return root && hasValidWorkspaceSlot(root) ? root : null;
+}
+function parseMcpRoot(entry, cwd) {
+  const raw = typeof entry === "string" ? entry : entry?.uri;
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^file:/i.test(trimmed)) {
+    try {
+      return resolve7(fileURLToPath2(trimmed));
+    } catch {
+      return null;
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(trimmed)) return null;
+  return resolve7(cwd, trimmed);
+}
+function isInsideOrSame(parentDir, childDir) {
+  const rel = relative4(resolve7(parentDir), resolve7(childDir));
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${sep5}`) && !isAbsolute6(rel);
+}
+function orderMcpRoots(mcpRoots, cwd) {
+  const parsed = mcpRoots.map((entry) => parseMcpRoot(entry, cwd)).filter(Boolean);
+  const enclosing = [];
+  const others = [];
+  for (const r of parsed) {
+    (isInsideOrSame(r, cwd) ? enclosing : others).push(r);
+  }
+  return [...enclosing, ...others];
+}
+function resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd = process.cwd(), env = process.env } = {}) {
+  if (projectDir !== void 0 && projectDir !== null && String(projectDir).trim() !== "") {
+    const target = resolve7(cwd, String(projectDir).trim());
+    if (isExcludedWorkspaceRoot(target, env) || !isDir(target)) return null;
+    const gitRoot = findGitRootRaw(target, env);
+    const chosen = gitRoot ?? target;
+    return hasValidWorkspaceSlot(chosen) ? chosen : null;
+  }
+  if (draftPath !== void 0 && draftPath !== null && String(draftPath).trim() !== "") {
+    const fromDraft = findGitRoot(dirname4(resolve7(cwd, String(draftPath).trim())), env);
+    if (fromDraft) return fromDraft;
+  }
+  if (Array.isArray(mcpRoots)) {
+    for (const candidate of orderMcpRoots(mcpRoots, cwd)) {
+      const fromRoot = findGitRoot(candidate, env);
+      if (fromRoot) return fromRoot;
+    }
+  }
+  if (cwd !== void 0 && cwd !== null && String(cwd).trim() !== "") {
+    return findGitRoot(resolve7(String(cwd).trim()), env);
+  }
+  return null;
+}
+function ensureWorkspacePagesDir(workspaceRoot, env = process.env) {
+  if (!workspaceRoot || typeof workspaceRoot !== "string") {
+    return { ok: false, workspacePagesRoot: "", error: "Missing workspace root" };
+  }
+  const root = resolve7(workspaceRoot);
+  const workspacePagesRoot = join13(root, WS_DIR_NAME);
+  if (isExcludedWorkspaceRoot(root, env) || !isDir(root)) {
+    return { ok: false, workspacePagesRoot, error: `Invalid workspace root: ${root}` };
+  }
+  const existing = lstatSync5(workspacePagesRoot, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
+  }
+  try {
+    mkdirSync5(workspacePagesRoot, { recursive: true });
+    const created = lstatSync5(workspacePagesRoot, { throwIfNoEntry: false });
+    if (!created || created.isSymbolicLink() || !created.isDirectory()) {
+      return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
+    }
+  } catch (e) {
+    return { ok: false, workspacePagesRoot, error: e.message, denied: isDenied(e) };
+  }
+  try {
+    writeFileSync7(join13(workspacePagesRoot, ".gitignore"), "*\n", { flag: "wx" });
+  } catch (e) {
+    if (e.code !== "EEXIST") {
+      return { ok: false, workspacePagesRoot, error: e.message, denied: isDenied(e) };
+    }
+  }
+  return { ok: true, workspacePagesRoot };
+}
+function workspaceKey(workspaceRoot) {
+  return createHash3("sha256").update(normalizeForCompare(workspaceRoot)).digest("hex").slice(0, 12);
+}
+function workspaceIndexPath(env = process.env) {
+  return join13(amHome(env), "workspaces.json");
+}
+function readWorkspaceIndex(env = process.env) {
+  const file = workspaceIndexPath(env);
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync10(file, "utf8"));
+  } catch {
+    return [];
+  }
+  const entries = Array.isArray(raw?.workspaces) ? raw.workspaces : [];
+  const excludedSet = buildExcludedSet(env);
+  const byPath = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    if (!entry || typeof entry.root !== "string" || !entry.root.trim()) continue;
+    const root = resolve7(entry.root);
+    if (isExcludedWithSet(root, excludedSet) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
+    const lastUsedAt = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : 0;
+    const id = normalizeForCompare(root);
+    const prev = byPath.get(id);
+    if (!prev || lastUsedAt > prev.lastUsedAt) {
+      byPath.set(id, {
+        root,
+        key: workspaceKey(root),
+        name: basename5(root) || root,
+        lastUsedAt
+      });
+    }
+  }
+  return [...byPath.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt).slice(0, MAX_WORKSPACES);
+}
+function writeIndexAtomic(file, data) {
+  const tmp = join13(dirname4(file), `.${basename5(file)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  let fd = null;
+  let created = false;
+  try {
+    fd = openSync(tmp, "wx", 384);
+    created = true;
+    writeFileSync7(fd, `${JSON.stringify(data, null, 2)}
+`);
+    closeSync(fd);
+    fd = null;
+    renameOver(tmp, file);
+  } finally {
+    if (fd !== null) closeSync(fd);
+    if (created) rmSync6(tmp, { force: true });
+  }
+}
+function registerWorkspace(workspaceRoot, env = process.env) {
+  if (env?.AM_NO_WORKSPACE_INDEX === "1") return false;
+  if (!workspaceRoot || typeof workspaceRoot !== "string") return false;
+  const root = resolve7(workspaceRoot);
+  if (isExcludedWorkspaceRoot(root, env) || !isDir(root) || !hasExistingWorkspaceSlot(root)) {
+    return false;
+  }
+  const entry = {
+    root,
+    key: workspaceKey(root),
+    name: basename5(root) || root,
+    lastUsedAt: Date.now()
+  };
+  const rest = readWorkspaceIndex(env).filter((item) => !samePath2(item.root, root));
+  const workspaces = [entry, ...rest].sort((a, b) => b.lastUsedAt - a.lastUsedAt).slice(0, MAX_WORKSPACES);
+  try {
+    ensureHome(amHome(env));
+    writeIndexAtomic(workspaceIndexPath(env), { version: 1, workspaces });
+    return true;
+  } catch (e) {
+    if (isDenied(e)) return false;
+    throw e;
+  }
+}
+function workspaceForKey(key, env = process.env, extraRoots = []) {
+  if (!key || typeof key !== "string") return null;
+  for (const extra of extraRoots ?? []) {
+    if (!extra || typeof extra !== "string") continue;
+    const root = resolve7(extra);
+    if (!isExcludedWorkspaceRoot(root, env) && workspaceKey(root) === key && isDir(root) && hasValidWorkspaceSlot(root)) {
+      return root;
+    }
+  }
+  const match = readWorkspaceIndex(env).find((item) => item.key === key);
+  return match ? match.root : null;
+}
+function workspaceRootFromPagePath(filePath, env = process.env) {
+  if (!filePath || typeof filePath !== "string") return null;
+  const resolvedFile = resolve7(filePath);
+  const fileName = basename5(resolvedFile);
+  if (!fileName.endsWith(".html") || fileName === ".html") return null;
+  const sessionDir = dirname4(resolvedFile);
+  const session = basename5(sessionDir);
+  if (!session || session === "." || session === "..") return null;
+  const workspacePagesRoot = dirname4(sessionDir);
+  if (basename5(workspacePagesRoot) !== WS_DIR_NAME) return null;
+  const workspaceRoot = dirname4(workspacePagesRoot);
+  if (!workspaceRoot || samePath2(workspaceRoot, workspacePagesRoot)) return null;
+  if (isExcludedWorkspaceRoot(workspaceRoot, env)) return null;
+  const rootStat = lstatSync5(workspaceRoot, { throwIfNoEntry: false });
+  if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) return null;
+  const pagesStat = lstatSync5(workspacePagesRoot, { throwIfNoEntry: false });
+  if (pagesStat && (pagesStat.isSymbolicLink() || !pagesStat.isDirectory())) return null;
+  const sessionStat = lstatSync5(sessionDir, { throwIfNoEntry: false });
+  if (sessionStat && (sessionStat.isSymbolicLink() || !sessionStat.isDirectory())) return null;
+  const fileStat = lstatSync5(resolvedFile, { throwIfNoEntry: false });
+  if (fileStat && (fileStat.isSymbolicLink() || !fileStat.isFile())) return null;
+  return { workspaceRoot, workspacePagesRoot, session, fileName };
+}
+
+// src/mcp-state.js
+import { readFileSync as readFileSync13, readdirSync as readdirSync5, existsSync as existsSync8, lstatSync as lstatSync7 } from "node:fs";
+import { join as join16, resolve as resolve10, basename as basename7, dirname as dirname6 } from "node:path";
+
+// src/page-io.js
+import { readFileSync as readFileSync11, writeFileSync as writeFileSync8, mkdirSync as mkdirSync6, existsSync as existsSync7, rmSync as rmSync7, statSync as statSync8, lstatSync as lstatSync6, readdirSync as readdirSync4, chmodSync as chmodSync2, openSync as openSync2, closeSync as closeSync2 } from "node:fs";
+import { join as join14, resolve as resolve8, relative as relative5, isAbsolute as isAbsolute7, dirname as dirname5, basename as basename6, sep as sep6 } from "node:path";
+import { randomBytes as randomBytes2 } from "node:crypto";
+
 // src/math-load.js
 async function loadMath(source) {
   if (!mayHaveMath(String(source))) return;
@@ -15064,604 +15378,7 @@ ${text2.replace(/^\n+/, "")}`;
   return [...lines.slice(0, start), ...newLines, ...lines.slice(end)].join("\n");
 }
 
-// src/serve.js
-import { createServer } from "node:http";
-import { connect as connect2, isIP as isIP2 } from "node:net";
-import { spawnSync as spawnSync3 } from "node:child_process";
-import { networkInterfaces, uptime } from "node:os";
-import { randomBytes as randomBytes2 } from "node:crypto";
-import { readFileSync as readFileSync11, writeFileSync as writeFileSync8, renameSync as renameSync6, rmSync as rmSync7, lstatSync as lstatSync5, existsSync as existsSync7, openSync, fstatSync, closeSync, linkSync, constants as fsConstants } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { join as join14, resolve as resolve8, dirname as dirname4, basename as basename5 } from "node:path";
-
-// src/serve-core.js
-import { createHmac, createHash as createHash3, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync as readFileSync10, writeFileSync as writeFileSync7, renameSync as renameSync5, rmSync as rmSync6, mkdirSync as mkdirSync5, watch } from "node:fs";
-import { lstat, realpath, stat } from "node:fs/promises";
-import { isIP } from "node:net";
-import { join as join13, resolve as resolve7, sep as sep5 } from "node:path";
-var HOST = "127.0.0.1";
-var TOKEN_LENGTH = 22;
-var PREFIX_OF = Object.freeze({ pages: "p", videos: "v" });
-var EVENTS = "e";
-var SETTLE_MS2 = 150;
-var LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
-var SANDBOX = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads";
-var HEADERS = Object.freeze({
-  "Content-Security-Policy": `frame-ancestors 'none'; ${SANDBOX}`,
-  "X-Frame-Options": "DENY",
-  "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "no-referrer",
-  "Cache-Control": "no-store",
-  "Cross-Origin-Resource-Policy": "same-origin"
-});
-var STATE_DIR = "serve-state";
-var MAX_STATE_BYTES = 64 * 1024;
-var STATE_KEYS = Object.freeze(["reply", "remark"]);
-function pageToken(secret, dir, file) {
-  return createHmac("sha256", secret).update(`${dir}/${file}`).digest("base64url").slice(0, TOKEN_LENGTH);
-}
-function pageLink({ port, secret, baseUrl }, dir, file) {
-  const origin = baseUrl ?? `http://${HOST}:${port}`;
-  return `${origin}/${PREFIX_OF[dir]}/${pageToken(secret, dir, file)}/${encodeURIComponent(file)}`;
-}
-function eventLink({ secret }, file) {
-  return `/${EVENTS}/${pageToken(secret, "pages", file)}/${encodeURIComponent(file)}`;
-}
-function validFileName(name2) {
-  return typeof name2 === "string" && name2.length > 0 && name2.endsWith(".html") && !/[/\\\0]/.test(name2) && !name2.includes("..");
-}
-function tokenMatches(secret, dir, file, token) {
-  const expected = Buffer.from(pageToken(secret, dir, file));
-  const given = Buffer.from(token);
-  return given.length === expected.length && timingSafeEqual(given, expected);
-}
-function hostAllowed(host, additional = []) {
-  if (LOOPBACK_HOST.test(host ?? "")) return true;
-  if (typeof host !== "string") return false;
-  const value = host.toLowerCase();
-  return additional.some((allowed) => {
-    if (value === allowed.toLowerCase()) return true;
-    if (isIP(allowed) !== 4 || !value.startsWith(allowed + ":")) return false;
-    const port = value.slice(allowed.length + 1);
-    return /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535;
-  });
-}
-function reply(req, res, status, type, body = "") {
-  res.writeHead(status, { ...HEADERS, "Content-Type": type, "Content-Length": Buffer.byteLength(body) });
-  res.end(req.method === "HEAD" ? void 0 : body);
-}
-var notFound = (req, res) => reply(req, res, 404, "text/plain; charset=utf-8", "Not found\n");
-async function readJsonBody(req, res, maxBytes = MAX_STATE_BYTES) {
-  const type = (req.headers["content-type"] ?? "").toLowerCase();
-  if (!type.startsWith("application/json")) {
-    reply(req, res, 415, "text/plain; charset=utf-8", "Unsupported media type\n");
-    return null;
-  }
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    chunks.push(chunk);
-    if (size > maxBytes) {
-      res.setHeader("Connection", "close");
-      reply(req, res, 413, "text/plain; charset=utf-8", "State too large\n");
-      return null;
-    }
-  }
-  const body = Buffer.concat(chunks).toString("utf8");
-  let parsed;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    reply(req, res, 400, "text/plain; charset=utf-8", "Invalid JSON\n");
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    reply(req, res, 400, "text/plain; charset=utf-8", "Invalid JSON\n");
-    return null;
-  }
-  return parsed;
-}
-async function resolvePage(home, dir, file, pages = resolve7(home, "pages")) {
-  try {
-    const root = await realpath(dir === "pages" ? pages : join13(home, dir));
-    const path = join13(root, file);
-    if (!(await lstat(path)).isFile()) return null;
-    const real = await realpath(path);
-    return real.startsWith(root + sep5) ? real : null;
-  } catch {
-    return null;
-  }
-}
-async function pageVersionForFile(filePath) {
-  try {
-    const s = await stat(filePath);
-    return `${s.mtimeMs}:${s.size}:${s.ino}`;
-  } catch {
-    return null;
-  }
-}
-async function pageVersion(home, file, pages = resolve7(home, "pages")) {
-  const real = await resolvePage(home, "pages", file, pages);
-  return real ? pageVersionForFile(real) : null;
-}
-var stateFile = (home, token) => join13(home, STATE_DIR, `${createHash3("sha256").update(token).digest("hex")}.json`);
-function readServeState(home, token) {
-  try {
-    const record2 = JSON.parse(readFileSync10(stateFile(home, token), "utf8"));
-    return record2 && typeof record2 === "object" ? record2 : null;
-  } catch {
-    return null;
-  }
-}
-function writeServeState(home, token, record2) {
-  const dir = join13(home, STATE_DIR);
-  mkdirSync5(dir, { recursive: true, mode: 448 });
-  const path = stateFile(home, token);
-  const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
-    writeFileSync7(tmp, `${JSON.stringify(record2)}
-`, { mode: 384, flag: "wx" });
-    renameSync5(tmp, path);
-  } finally {
-    rmSync6(tmp, { force: true });
-  }
-}
-function restorable(record2, version) {
-  if (!record2 || version === null || record2.version !== version) return null;
-  const state = Object.fromEntries(STATE_KEYS.filter((k) => record2[k] !== void 0).map((k) => [k, record2[k]]));
-  return Object.keys(state).length ? state : null;
-}
-function withLiveReload(html, eventPath, serve, broker) {
-  const { ui } = resolveLanguage({ declared: readPage(html).lang });
-  const script = `<script data-live="${esc(JSON.stringify({ url: eventPath, ui: ui.live }))}">${LIVE_SCRIPT_BODY}</script>
-`;
-  const attrs = [
-    serve ? ` data-am-save="${esc(serve.save)}"${serve.state ? ` data-am-state="${esc(JSON.stringify(serve.state))}"` : ""}` : "",
-    broker ? ` data-am-broker="${esc(JSON.stringify(broker))}"` : ""
-  ].join("");
-  const withState = attrs && /<body\b[^>]*>/i.test(html) ? html.replace(/(<body\b)([^>]*)>/i, (_m, tag, own) => `${tag}${own}${attrs}>`) : html;
-  const at3 = withState.search(/<\/body>(?![\s\S]*<\/body>)/i);
-  return at3 === -1 ? withState + script : withState.slice(0, at3) + script + withState.slice(at3);
-}
-function liveStreams(home, pages = resolve7(home, "pages")) {
-  const streams = /* @__PURE__ */ new Map();
-  const seen = /* @__PURE__ */ new Map();
-  let watcher = null;
-  let timer = null;
-  let running = false;
-  let again = false;
-  let opening = 0;
-  const stopIfIdle = () => {
-    if (streams.size === 0 && opening === 0) stopWatching();
-  };
-  const version = (file) => pageVersion(home, file, pages);
-  const compare = async () => {
-    for (const [file, open] of streams) {
-      const now = await version(file);
-      if (now === null || now === seen.get(file)) continue;
-      seen.set(file, now);
-      for (const res of open) if (!res.writableEnded) res.write("event: changed\ndata: changed\n\n");
-    }
-  };
-  const run2 = async () => {
-    timer = null;
-    if (running) {
-      again = true;
-      return;
-    }
-    running = true;
-    try {
-      do {
-        again = false;
-        await compare();
-      } while (again);
-    } catch {
-    } finally {
-      running = false;
-    }
-  };
-  const settle3 = () => {
-    clearTimeout(timer);
-    timer = setTimeout(run2, SETTLE_MS2);
-  };
-  const startWatching = () => {
-    if (watcher) return;
-    try {
-      watcher = watch(pages, settle3);
-    } catch {
-      return;
-    }
-    watcher.on("error", stopWatching);
-  };
-  function stopWatching() {
-    clearTimeout(timer);
-    timer = null;
-    watcher?.close();
-    watcher = null;
-  }
-  return {
-    // The headers go out only after the page's version is recorded, so a change right after the stream opens is not missed.
-    async open(file, res, headers) {
-      startWatching();
-      opening += 1;
-      let now;
-      try {
-        now = await version(file);
-      } finally {
-        opening -= 1;
-      }
-      if (res.destroyed) return stopIfIdle();
-      if (!streams.has(file)) {
-        streams.set(file, /* @__PURE__ */ new Set());
-        seen.set(file, now);
-      }
-      streams.get(file).add(res);
-      res.on("close", () => {
-        const open = streams.get(file);
-        open?.delete(res);
-        if (open?.size === 0) {
-          streams.delete(file);
-          seen.delete(file);
-        }
-        stopIfIdle();
-      });
-      res.writeHead(200, headers);
-      res.write(": open\n\n");
-    },
-    close() {
-      stopWatching();
-      for (const open of streams.values()) for (const res of open) res.end();
-      streams.clear();
-    }
-  };
-}
-
-// src/serve.js
-var DEFAULT_PORT = 8765;
-var LAN_BIND = "0.0.0.0";
-var PREFIX2 = Object.freeze({ p: "pages", v: "videos" });
-var EVENTS2 = "e";
-var SAVE = "r";
-function lanRank(address) {
-  const [a, b] = address.split(".").map(Number);
-  if (a === 192 && b === 168) return 0;
-  if (a === 10) return 1;
-  if (a === 172 && b >= 16 && b <= 31) return 2;
-  return 3;
-}
-var compareOctets = (x2, y2) => {
-  const [p, q2] = [x2, y2].map((address) => address.split(".").map(Number));
-  const i = p.findIndex((n, k) => n !== q2[k]);
-  return i === -1 ? 0 : p[i] - q2[i];
-};
-function lanIPv4Addresses(interfaces = networkInterfaces()) {
-  return [...new Set(Object.values(interfaces).flatMap((entries) => entries ?? []).filter(({ address, family, internal }) => (family === "IPv4" || family === 4) && !internal && isIP2(address) === 4 && address !== LAN_BIND && !address.startsWith("127.") && !address.startsWith("169.254.")).map(({ address }) => address))].sort((x2, y2) => lanRank(x2) - lanRank(y2) || compareOctets(x2, y2));
-}
-function publicUrlOrigin(input) {
-  const error = () => new ServeError("--public-url must be an http:// or https:// origin without a path, credentials, query or fragment");
-  if (typeof input !== "string" || !/^https?:\/\/[^\s/?#]+\/?$/i.test(input)) throw error();
-  let url;
-  try {
-    url = new URL(input);
-  } catch {
-    throw error();
-  }
-  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash || !url.hostname || url.hostname === LAN_BIND) throw error();
-  return url.origin;
-}
-var TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
-function readTailscaleStatus(run2 = (cmd) => spawnSync3(cmd, ["status", "--json"], { encoding: "utf8", timeout: 5e3, env: { ...process.env, TAILSCALE_BE_CLI: "1" } })) {
-  let result = run2("tailscale");
-  if (result.error?.code === "ENOENT" && process.platform === "darwin" && existsSync7(TAILSCALE_APP)) result = run2(TAILSCALE_APP);
-  if (result.error?.code === "ENOENT") {
-    throw new ServeError("--tailscale needs the tailscale CLI: install Tailscale (https://tailscale.com/download) and make sure `tailscale` is on PATH");
-  }
-  if (result.error || result.status !== 0) {
-    const why = result.error?.message ?? (result.stderr || "").trim().split("\n")[0] ?? "";
-    throw new ServeError(`tailscale status failed${why ? `: ${why}` : ""}`);
-  }
-  try {
-    return JSON.parse(result.stdout);
-  } catch {
-    throw new ServeError("Cannot parse the output of tailscale status --json");
-  }
-}
-function tailscaleTarget(status) {
-  const state = status?.BackendState;
-  if (state !== "Running") {
-    throw new ServeError(`Tailscale is not running (state: ${state ?? "unknown"}); run \`tailscale up\` first`);
-  }
-  const address = (status.Self?.TailscaleIPs ?? []).find((ip) => isIP2(ip) === 4);
-  if (!address) throw new ServeError("This machine has no Tailscale IPv4 address; check `tailscale status`");
-  const dns = typeof status.Self?.DNSName === "string" ? status.Self.DNSName.replace(/\.$/, "") : "";
-  return { address, host: status.CurrentTailnet?.MagicDNSEnabled === true && dns ? dns : address };
-}
-var ServeError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "ServeError";
-  }
-};
-var SECRET_PATTERN = /^[0-9a-f]{64}$/;
-function loadSecret(secretFile) {
-  if (secretFile === void 0) return randomBytes2(32).toString("hex");
-  try {
-    if (fsConstants.O_NOFOLLOW === void 0 && lstatSync5(secretFile).isSymbolicLink()) {
-      throw new ServeError("--secret-file must not be a symbolic link");
-    }
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-    const fd = openSync(secretFile, flags);
-    try {
-      const mode = fstatSync(fd);
-      if (!mode.isFile()) throw new ServeError("--secret-file must be a regular file");
-      if (process.platform !== "win32" && mode.mode & 36) throw new ServeError("--secret-file must not be readable by group or others");
-      const secret = readFileSync11(fd, "utf8");
-      if (!SECRET_PATTERN.test(secret)) throw new ServeError("--secret-file must contain exactly 64 lowercase hex characters");
-      return secret;
-    } finally {
-      closeSync(fd);
-    }
-  } catch (e) {
-    if (e instanceof ServeError) throw e;
-    if (e?.code !== "ENOENT") throw new ServeError(`Cannot read --secret-file: ${e.message}`);
-    const secret = randomBytes2(32).toString("hex");
-    const tmp = `${secretFile}.${process.pid}.${randomBytes2(16).toString("hex")}.tmp`;
-    try {
-      writeFileSync8(tmp, secret, { mode: 384, flag: "wx" });
-      try {
-        linkSync(tmp, secretFile);
-      } catch (publishError) {
-        if (publishError?.code === "EEXIST") return loadSecret(secretFile);
-        throw publishError;
-      }
-      return secret;
-    } catch (writeError) {
-      if (writeError instanceof ServeError) throw writeError;
-      throw new ServeError(`Cannot create --secret-file: ${writeError.message}`);
-    } finally {
-      rmSync7(tmp, { force: true });
-    }
-  }
-}
-var infoPath = (home) => join14(home, "serve.json");
-function alive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-var BOOT_SLACK_MS = 5e3;
-var bootedBefore = (startedAt) => startedAt < Date.now() - uptime() * 1e3 - BOOT_SLACK_MS;
-function readServeInfo(home) {
-  try {
-    const info = JSON.parse(readFileSync11(infoPath(home), "utf8"));
-    const validBase = info?.baseUrl === void 0 || typeof info.baseUrl === "string" && publicUrlOrigin(info.baseUrl) === info.baseUrl;
-    const ok = info && Number.isInteger(info.port) && typeof info.secret === "string" && info.secret.length > 0 && Number.isFinite(info.startedAt) && !bootedBefore(info.startedAt) && alive(info.pid) && validBase;
-    const host = isIP2(info.host) ? info.host : void 0;
-    return ok ? { pid: info.pid, port: info.port, secret: info.secret, baseUrl: info.baseUrl, host } : null;
-  } catch {
-    return null;
-  }
-}
-function serveLink(home, file, pages = resolve8(home, "pages")) {
-  try {
-    const info = readServeInfo(home);
-    if (!info) return null;
-    const path = resolve8(file);
-    const dir = [["pages", resolve8(pages)], ["videos", resolve8(home, "videos")]].find(([, root]) => dirname4(path) === root)?.[0];
-    const name2 = basename5(path);
-    return dir && validFileName(name2) ? pageLink(info, dir, name2) : null;
-  } catch {
-    return null;
-  }
-}
-function writeInfo(home, info) {
-  ensureHome(home);
-  const tmp = `${infoPath(home)}.${process.pid}.tmp`;
-  try {
-    rmSync7(tmp, { force: true });
-    writeFileSync8(tmp, `${JSON.stringify(info)}
-`, { mode: 384, flag: "wx" });
-    renameSync6(tmp, infoPath(home));
-  } finally {
-    rmSync7(tmp, { force: true });
-  }
-}
-function removeInfo(home, secret, port) {
-  try {
-    const info = JSON.parse(readFileSync11(infoPath(home), "utf8"));
-    if (info.secret === secret && info.port === port) rmSync7(infoPath(home), { force: true });
-  } catch {
-  }
-}
-async function saveState(req, res, home, secret, file, token, version) {
-  const allow = "PUT, OPTIONS";
-  const cors = {
-    "Access-Control-Allow-Origin": "null",
-    "Access-Control-Allow-Methods": allow,
-    "Access-Control-Allow-Headers": "content-type",
-    "Access-Control-Max-Age": "600"
-  };
-  if (req.method === "OPTIONS") {
-    res.writeHead(204, { ...HEADERS, ...cors, Allow: allow });
-    return res.end();
-  }
-  if (req.method !== "PUT") {
-    res.setHeader("Allow", allow);
-    return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
-  }
-  const { origin, "sec-fetch-dest": dest } = req.headers;
-  if (origin !== void 0 && origin !== "null" || dest !== void 0 && dest !== "empty") return notFound(req, res);
-  if (!tokenMatches(secret, "pages", file, token) || version === null) return notFound(req, res);
-  const patch = await readJsonBody(req, res, MAX_STATE_BYTES);
-  if (!patch) return;
-  const part = Object.fromEntries(STATE_KEYS.filter((k) => patch[k] !== void 0).map((k) => [k, patch[k]]));
-  if (!Object.keys(part).length) return reply(req, res, 400, "text/plain; charset=utf-8", "Nothing to save\n");
-  const previous = readServeState(home, token);
-  const base = previous && previous.version === version ? previous : {};
-  const next = { ...base, ...part, version, file };
-  if (Buffer.byteLength(`${JSON.stringify(next)}
-`) > MAX_STATE_BYTES) {
-    return reply(req, res, 413, "text/plain; charset=utf-8", "State too large\n");
-  }
-  try {
-    writeServeState(home, token, next);
-  } catch {
-    return reply(req, res, 500, "text/plain; charset=utf-8", "Cannot save the state\n");
-  }
-  res.writeHead(204, { ...HEADERS, ...cors });
-  return res.end();
-}
-async function openEvents(req, res, home, file, live, pages = resolve8(home, "pages")) {
-  if (req.method !== "GET") {
-    res.setHeader("Allow", "GET");
-    return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
-  }
-  const { origin, "sec-fetch-dest": dest } = req.headers;
-  if (origin !== void 0 && origin !== "null" || dest !== void 0 && dest !== "empty") return notFound(req, res);
-  if (!await resolvePage(home, "pages", file, pages)) return notFound(req, res);
-  return live.open(file, res, { ...HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Access-Control-Allow-Origin": "null" });
-}
-function handler(home, secret, allowedHosts, live, pages = resolve8(home, "pages")) {
-  return async (req, res) => {
-    try {
-      if (!hostAllowed(req.headers.host, allowedHosts)) return notFound(req, res);
-      const parts = req.url.split(/[?#]/)[0].split("/");
-      if (parts.length !== 4 || parts[0] !== "") return notFound(req, res);
-      const [, prefix, token, raw] = parts;
-      let file;
-      try {
-        file = decodeURIComponent(raw);
-      } catch {
-        return notFound(req, res);
-      }
-      if (!validFileName(file)) return notFound(req, res);
-      if (prefix === SAVE) {
-        const version = await pageVersion(home, file, pages);
-        if (!token) return notFound(req, res);
-        return await saveState(req, res, home, secret, file, token, version);
-      }
-      if (req.method !== "GET" && req.method !== "HEAD") {
-        res.setHeader("Allow", "GET, HEAD");
-        return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
-      }
-      const events = prefix === EVENTS2;
-      const dir = events ? "pages" : Object.hasOwn(PREFIX2, prefix) ? PREFIX2[prefix] : void 0;
-      if (!dir || !token) return notFound(req, res);
-      if (!tokenMatches(secret, dir, file, token)) return notFound(req, res);
-      if (events) return await openEvents(req, res, home, file, live, pages);
-      const dest = req.headers["sec-fetch-dest"];
-      if (dest !== void 0 && dest !== "document") return notFound(req, res);
-      const real = await resolvePage(home, dir, file, pages);
-      if (!real) return notFound(req, res);
-      const html = await readFile(real);
-      const page = LOOPBACK_HOST.test(req.headers.host) ? html.toString("utf8") : withoutUpdateNotice(html.toString("utf8"));
-      const body = dir === "pages" ? withLiveReload(page, eventLink({ secret }, file), {
-        save: `/${SAVE}/${token}/${encodeURIComponent(file)}`,
-        state: restorable(readServeState(home, token), await pageVersion(home, file, pages)) ?? void 0
-      }) : page;
-      return reply(req, res, 200, "text/html; charset=utf-8", body);
-    } catch {
-      return notFound(req, res);
-    }
-  };
-}
-function listening(port, host = HOST, timeout = 500) {
-  return new Promise((done) => {
-    const socket = connect2({ host, port });
-    const end = (up) => {
-      socket.destroy();
-      done(up);
-    };
-    socket.setTimeout(timeout, () => end(false));
-    socket.once("connect", () => end(true));
-    socket.once("error", () => end(false));
-  });
-}
-async function startServer({ home, port = DEFAULT_PORT, lan = false, publicUrl, lanAddresses, secretFile, tailscale = false, tailscaleStatus, bindHost, pagesDir: pagesDir2 = resolve8(home, "pages") }) {
-  const addresses = lan ? lanAddresses ?? lanIPv4Addresses() : [];
-  if (lan && (!addresses.length || addresses.some((address) => isIP2(address) !== 4 || address === LAN_BIND || address.startsWith("127.")))) {
-    throw new ServeError("--lan needs at least one active non-loopback IPv4 interface");
-  }
-  const publicOrigin = publicUrl === void 0 ? null : publicUrlOrigin(publicUrl);
-  if (tailscale && (lan || publicOrigin)) throw new ServeError("--tailscale cannot be combined with --lan or --public-url");
-  const tail = tailscale ? tailscaleTarget(tailscaleStatus ? tailscaleStatus() : readTailscaleStatus()) : null;
-  const listenHost = tail ? bindHost ?? tail.address : lan ? LAN_BIND : HOST;
-  const allowedHosts = [...addresses, ...publicOrigin ? [new URL(publicOrigin).host] : [], ...tail ? [tail.address, tail.host] : []];
-  const running = readServeInfo(home);
-  if (running && await listening(running.port, running.host)) throw new ServeError(`am serve is already running on ${running.baseUrl ?? `http://${HOST}:${running.port}`} (pid ${running.pid}); stop it first`);
-  if (tail && !secretFile) ensureHome(home);
-  const secret = loadSecret(secretFile ?? (tail ? join14(home, "serve-secret") : void 0));
-  const live = liveStreams(home, pagesDir2);
-  const server = createServer(handler(home, secret, allowedHosts, live, pagesDir2));
-  await new Promise((done, fail) => {
-    server.once("error", (e) => fail(e.code === "EADDRINUSE" ? new ServeError(`Port ${port} is already in use; pick another with am serve --port <n>`) : tail && e.code === "EADDRNOTAVAIL" ? new ServeError(`Cannot listen on ${listenHost}: Tailscale in userspace-networking mode has no interface for it. For tailnet devices, run \`tailscale serve --bg ${port}\` and am serve --public-url https://<machine>.<tailnet>.ts.net; --lan reaches only the local network`) : e));
-    server.listen(port, listenHost, done);
-  });
-  const actual = server.address().port;
-  if (tail) allowedHosts.push(`${tail.host}:${actual}`);
-  const baseUrl = publicOrigin ?? (tail ? new URL(`http://${tail.host}:${actual}`).origin : `http://${lan ? addresses[0] : HOST}:${actual}`);
-  try {
-    writeInfo(home, { pid: process.pid, port: actual, secret, startedAt: Date.now(), baseUrl, ...tail ? { host: listenHost } : {} });
-  } catch (e) {
-    server.closeAllConnections();
-    await new Promise((done) => server.close(done));
-    throw new ServeError(`Cannot save serve.json; server stopped: ${e.message}`);
-  }
-  let closed;
-  const close = () => {
-    closed ??= new Promise((done) => {
-      removeInfo(home, secret, actual);
-      live.close();
-      server.close(() => done());
-      server.closeAllConnections();
-    });
-    return closed;
-  };
-  return { port: actual, secret, close, baseUrl, addresses, lan, tailscale: !!tail, secretPath: tail && !secretFile ? join14(home, "serve-secret") : secretFile };
-}
-async function runServe({ home, port, lan = false, publicUrl, secretFile, tailscale = false, pagesDir: pagesDir2, print, fail }) {
-  let srv;
-  try {
-    srv = await startServer({ home, port, lan, publicUrl, secretFile, tailscale, pagesDir: pagesDir2 });
-  } catch (e) {
-    if (!(e instanceof ServeError)) throw e;
-    fail(`\u2717 ${e.message}`);
-    return 1;
-  }
-  return new Promise((done) => {
-    const stop = () => srv.close().then(() => done(0));
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
-    process.once("SIGHUP", stop);
-    process.once("exit", () => removeInfo(home, srv.secret, srv.port));
-    if (srv.tailscale) {
-      print(`Serving pages on ${srv.baseUrl} on your tailnet only (Ctrl-C to stop). am render prints a link for each page.`);
-      print(`Links stay valid across restarts. To revoke every link, stop the server, delete ${srv.secretPath} and start it again.`);
-    } else if (lan) {
-      print(`Serving pages on ${LAN_BIND}:${srv.port} (Ctrl-C to stop). am render prints a link for each page.`);
-      print("WARNING: --lan exposes this port on every IPv4 interface, without built-in TLS. A page link is a secret: use a trusted LAN or an HTTPS reverse proxy.");
-      for (const address of srv.addresses) print(`LAN address: http://${address}:${srv.port}`);
-    } else {
-      print(`Serving pages on http://${HOST}:${srv.port} (Ctrl-C to stop). am render prints a link for each page.`);
-      if (!publicUrl) print(`Reaching it from another computer: run ssh -L ${srv.port}:${HOST}:${srv.port} user@host there, then open the links in its browser.`);
-    }
-    if (publicUrl) {
-      print(`Public link origin: ${srv.baseUrl}`);
-      if (srv.baseUrl.startsWith("http://")) print("WARNING: --public-url uses HTTP; links and their capability tokens are not encrypted in transit.");
-    }
-  });
-}
-
 // src/page-io.js
-import { readFileSync as readFileSync12, writeFileSync as writeFileSync9, mkdirSync as mkdirSync6, existsSync as existsSync8, rmSync as rmSync8, statSync as statSync7, chmodSync as chmodSync2, openSync as openSync2, closeSync as closeSync2 } from "node:fs";
-import { join as join15, resolve as resolve9, relative as relative4, isAbsolute as isAbsolute6, dirname as dirname5, basename as basename6, sep as sep6 } from "node:path";
-import { randomBytes as randomBytes3 } from "node:crypto";
 var MAX_LISTED_WARNINGS = 20;
 function count(n, noun) {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
@@ -15685,6 +15402,8 @@ function nameSource({ file, title }) {
 function draftName(src) {
   return nameSource({ file: frontmatterValue(src, "file"), title: draftTitle(src) });
 }
+var normalizeForCompare2 = (p) => process.platform === "win32" ? resolve8(p).toLowerCase() : resolve8(p);
+var samePath3 = (a, b) => normalizeForCompare2(a) === normalizeForCompare2(b);
 function slug(title) {
   const s = String(title || "").replace(/[^A-Za-z0-9]+/g, "-").toLowerCase().replace(/^-+|-+$/g, "");
   if (!s) return "page";
@@ -15693,6 +15412,23 @@ function slug(title) {
   const at3 = cut.lastIndexOf("-");
   return at3 > 0 ? cut.slice(0, at3) : cut;
 }
+function englishSlug(raw, maxLen = 40, fallback = "page") {
+  if (typeof raw !== "string") return fallback;
+  const s = raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  if (!s) return fallback;
+  if (maxLen <= 0) return fallback;
+  if (s.length <= maxLen) return s;
+  if (s[maxLen] === "-") return s.slice(0, maxLen).replace(/-+$/, "") || fallback;
+  const cut = s.slice(0, maxLen);
+  if (cut.endsWith("-")) return cut.replace(/-+$/, "") || fallback;
+  const at3 = cut.lastIndexOf("-");
+  return (at3 > 0 ? cut.slice(0, at3) : cut) || fallback;
+}
+function sessionDateStamp(date = /* @__PURE__ */ new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 function stamp(d) {
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
@@ -15700,28 +15436,125 @@ function stamp(d) {
 function unusedPagePath(file) {
   for (let n = 1; ; n++) {
     const candidate = n === 1 ? file : file.replace(/\.html$/, `-${n}.html`);
-    if (!existsSync8(candidate)) return candidate;
+    if (!existsSync7(candidate) && !lstatSync6(candidate, { throwIfNoEntry: false })) return candidate;
   }
 }
-function outputPath(dir, title, opts, { env, io, fail }, folder = join15(amHome(env), dir)) {
+function hasRegularHtmlFiles(dir) {
+  const dirStat = lstatSync6(dir, { throwIfNoEntry: false });
+  if (!dirStat) return false;
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return true;
+  let entries;
+  try {
+    entries = readdirSync4(dir, { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  return entries.some((e) => {
+    if (!e.name.endsWith(".html")) return false;
+    const st3 = lstatSync6(join14(dir, e.name), { throwIfNoEntry: false });
+    return Boolean(st3 && !st3.isSymbolicLink() && st3.isFile());
+  });
+}
+function unusedDirPath(baseDir) {
+  for (let n = 1; ; n++) {
+    const candidate = n === 1 ? baseDir : `${baseDir}-${n}`;
+    if (!hasRegularHtmlFiles(candidate)) return candidate;
+  }
+}
+function resolveSessionDir(workspacePagesRoot, { session, topic, boundSessionDir, date } = {}) {
+  const wsRoot = resolve8(workspacePagesRoot);
+  const cleanedSession = typeof session === "string" ? session.replace(/[/\\]+/g, " ").trim() : "";
+  if (cleanedSession) {
+    const dated = cleanedSession.match(/^(\d{4}-\d{2}-\d{2})-(.+)$/);
+    const sessionName2 = dated ? `${dated[1]}-${englishSlug(dated[2], 40, "session")}` : `${sessionDateStamp(date)}-${englishSlug(cleanedSession, 40, "session")}`;
+    return { sessionDir: join14(wsRoot, sessionName2), sessionName: sessionName2 };
+  }
+  if (typeof boundSessionDir === "string" && boundSessionDir.trim() !== "") {
+    const resolvedBound = resolve8(boundSessionDir);
+    const info = lstatSync6(resolvedBound, { throwIfNoEntry: false });
+    if (samePath3(dirname5(resolvedBound), wsRoot) && basename6(resolvedBound) && (!info || !info.isSymbolicLink() && info.isDirectory())) {
+      return { sessionDir: resolvedBound, sessionName: basename6(resolvedBound) };
+    }
+  }
+  const rawTopic = typeof topic === "string" ? topic.replace(/[/\\]+/g, " ").trim() : "";
+  const topicSlug = englishSlug(rawTopic, 40, "");
+  const stampPrefix = sessionDateStamp(date);
+  if (!topicSlug) {
+    const sessionDir = unusedDirPath(join14(wsRoot, `${stampPrefix}-session`));
+    return { sessionDir, sessionName: basename6(sessionDir) };
+  }
+  const sessionName = `${stampPrefix}-${topicSlug}`;
+  return { sessionDir: join14(wsRoot, sessionName), sessionName };
+}
+function nextSequenceNumber(sessionDir) {
+  const dirStat = lstatSync6(sessionDir, { throwIfNoEntry: false });
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return 1;
+  let entries;
+  try {
+    entries = readdirSync4(sessionDir, { withFileTypes: true });
+  } catch {
+    return 1;
+  }
+  let max = 0;
+  for (const entry of entries) {
+    if (!entry.name.endsWith(".html")) continue;
+    const st3 = lstatSync6(join14(sessionDir, entry.name), { throwIfNoEntry: false });
+    if (!st3 || st3.isSymbolicLink() || !st3.isFile()) continue;
+    const m = entry.name.match(/^(\d{2,})-/);
+    if (!m) continue;
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return max + 1;
+}
+function workspaceOutputPath(workspaceRoot, { title, file, session, boundSessionDir, env = process.env, fail, date } = {}) {
+  const ensured = ensureWorkspacePagesDir(workspaceRoot, env);
+  if (!ensured.ok) {
+    fail?.(`\u2717 Cannot prepare workspace pages directory: ${ensured.error}`);
+    return null;
+  }
+  const topicCandidate = englishSlug(title, 40, "") ? title : file;
+  const { sessionDir } = resolveSessionDir(ensured.workspacePagesRoot, {
+    session,
+    topic: topicCandidate,
+    boundSessionDir,
+    date
+  });
+  try {
+    mkdirSync6(sessionDir, { recursive: true });
+    const dirStat = lstatSync6(sessionDir, { throwIfNoEntry: false });
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      fail?.(`\u2717 Session folder is not a real directory: ${sessionDir}`);
+      return null;
+    }
+  } catch (e) {
+    fail?.(`\u2717 Cannot create session folder ${sessionDir}: ${e.message}`);
+    return null;
+  }
+  const seq = String(nextSequenceNumber(sessionDir)).padStart(2, "0");
+  const fileSlug = englishSlug(nameSource({ file, title }), 40, "page");
+  const filePath = unusedPagePath(join14(sessionDir, `${seq}-${fileSlug}.html`));
+  return { filePath, sessionDir, workspacePagesRoot: ensured.workspacePagesRoot };
+}
+function outputPath(dir, title, opts, { env, io, fail }, folder = join14(amHome(env), dir)) {
   if (opts.out) {
-    const file2 = resolve9(io.cwd ?? process.cwd(), opts.out);
-    if (statSync7(file2, { throwIfNoEntry: false })?.isDirectory()) {
+    const file2 = resolve8(io.cwd ?? process.cwd(), opts.out);
+    if (statSync8(file2, { throwIfNoEntry: false })?.isDirectory()) {
       fail("\u2717 -o names a folder; give a file path, for example -o page.html");
       return null;
     }
     return file2;
   }
-  const file = join15(folder, `${slug(title)}-${stamp(new Date(io.now?.() ?? Date.now()))}.html`);
+  const file = join14(folder, `${slug(title)}-${stamp(new Date(io.now?.() ?? Date.now()))}.html`);
   return opts.replace === void 0 ? unusedPagePath(file) : file;
 }
 var inside = (dir, target) => {
-  const rel = relative4(resolve9(dir), resolve9(target));
-  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep6}`) && !isAbsolute6(rel);
+  const rel = relative5(resolve8(dir), resolve8(target));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep6}`) && !isAbsolute7(rel);
 };
 function modeOf(path) {
   try {
-    return statSync7(path, { throwIfNoEntry: false })?.mode;
+    return statSync8(path, { throwIfNoEntry: false })?.mode;
   } catch (e) {
     if (!isDenied(e)) throw e;
     return 384;
@@ -15729,35 +15562,35 @@ function modeOf(path) {
 }
 function writeAtomic2(file, content, defaultMode = 384, modeFrom = null) {
   mkdirSync6(dirname5(file), { recursive: true });
-  const tmp = join15(dirname5(file), `.${basename6(file)}.${process.pid}.${randomBytes3(6).toString("hex")}.tmp`);
-  const existingMode = (modeFrom && modeOf(modeFrom)) ?? statSync7(file, { throwIfNoEntry: false })?.mode;
+  const tmp = join14(dirname5(file), `.${basename6(file)}.${process.pid}.${randomBytes2(6).toString("hex")}.tmp`);
+  const existingMode = (modeFrom && modeOf(modeFrom)) ?? statSync8(file, { throwIfNoEntry: false })?.mode;
   const openMode = existingMode === void 0 ? defaultMode : 384;
   let fd = null;
   let created = false;
   try {
     fd = openSync2(tmp, "wx", openMode);
     created = true;
-    writeFileSync9(fd, content);
+    writeFileSync8(fd, content);
     closeSync2(fd);
     fd = null;
     if (existingMode !== void 0) chmodSync2(tmp, existingMode & 511);
     renameOver(tmp, file);
   } finally {
     if (fd !== null) closeSync2(fd);
-    if (created) rmSync8(tmp, { force: true });
+    if (created) rmSync7(tmp, { force: true });
   }
 }
-function writePage(file, html, env, pages = join15(amHome(env), "pages"), modeFrom = null) {
-  const home = resolve9(amHome(env));
-  const path = resolve9(file);
+function writePage(file, html, env, pages = join14(amHome(env), "pages"), modeFrom = null) {
+  const home = resolve8(amHome(env));
+  const path = resolve8(file);
   if (inside(home, path)) ensureHome(home);
   mkdirSync6(dirname5(file), { recursive: true });
-  if (!inside(pages, path)) return writeFileSync9(file, html);
+  if (!inside(pages, path)) return writeFileSync8(file, html);
   writeAtomic2(file, html, 438, modeFrom);
 }
 function savePage(html, file, { fallback, inPlace, pages, modeFrom }, { fail, env }) {
   const home = amHome(env);
-  const pageRoot = pages ?? join15(home, "pages");
+  const pageRoot = pages ?? join14(home, "pages");
   const inHome = inside(home, file);
   const hint = (path) => {
     if (inPlace) return "Copy the page to a folder this session can write to and patch the copy";
@@ -15770,10 +15603,10 @@ function savePage(html, file, { fallback, inPlace, pages, modeFrom }, { fail, en
   } catch (e) {
     if (!isDenied(e)) throw e;
     if (!(fallback && inHome)) return refuse(file, e), null;
-    const spare = join15(tempHome(), fallback, basename6(file));
+    const spare = join14(tempHome(), fallback, basename6(file));
     try {
       checkedTempHome({ create: true });
-      writePage(spare, html, env, join15(tempHome(), "pages"), modeFrom);
+      writePage(spare, html, env, join14(tempHome(), "pages"), modeFrom);
       return { file: spare, notice: `  ! ${home} is not writable (${e.code}): saved in the temporary folder, which the system may clear` };
     } catch (t) {
       if (t instanceof UnsafeTempHome2) fail(`\u2717 Cannot write the page: ${home} is not writable (${e.code}) and ${t.dir} is not a private folder of this user. Give -o a file in a folder this session can write to`);
@@ -15785,16 +15618,37 @@ function savePage(html, file, { fallback, inPlace, pages, modeFrom }, { fail, en
 }
 function removeEarlier(file, { fail }) {
   try {
-    rmSync8(file, { force: true });
+    rmSync7(file, { force: true });
   } catch (e) {
     if (!isDenied(e)) throw e;
     fail(`! Kept the earlier page ${file} (permission denied, ${e.code})`);
   }
 }
-function pagePath(arg, { env, io }, pages = join15(amHome(env), "pages")) {
-  const path = resolve9(io.cwd ?? process.cwd(), arg);
-  const folders = [resolve9(pages), resolve9(tempHome(), "pages")];
-  return folders.includes(dirname5(path)) && basename6(path).endsWith(".html") ? path : false;
+function pagePath(arg, ctx, pages = join14(amHome(ctx?.env), "pages"), { workspaceRoot, allowWorkspace = true } = {}) {
+  if (typeof arg !== "string" || !arg.trim()) return false;
+  const { env, io } = ctx ?? {};
+  const path = resolve8(io?.cwd ?? process.cwd(), arg);
+  const name2 = basename6(path);
+  if (!name2.endsWith(".html") || name2 === ".html") return false;
+  const folders = [resolve8(pages), resolve8(tempHome(env), "pages")];
+  const parent = dirname5(path);
+  if (folders.some((f2) => samePath3(f2, parent))) {
+    const dirStat = lstatSync6(parent, { throwIfNoEntry: false });
+    if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) return false;
+    const fileStat = lstatSync6(path, { throwIfNoEntry: false });
+    if (fileStat && (fileStat.isSymbolicLink() || !fileStat.isFile())) return false;
+    return path;
+  }
+  if (!allowWorkspace) return false;
+  const ws = workspaceRootFromPagePath(path, env);
+  if (!ws) return false;
+  if (workspaceRoot && typeof workspaceRoot === "string") {
+    const rootStat = lstatSync6(resolve8(workspaceRoot), { throwIfNoEntry: false });
+    if (samePath3(ws.workspaceRoot, workspaceRoot) && rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+      return false;
+    }
+  }
+  return path;
 }
 var hasRetryWarnings = (result) => result.warnings.length > 0 || (result.stats.codeWarnings ?? []).length > 0 || (result.stats.refWarnings ?? []).length > 0 || (result.stats.mathWarnings ?? []).length > 0;
 var hasWarnings = (result) => hasRetryWarnings(result) || (result.stats.componentWarnings ?? []).length > 0 || (result.stats.htmlWarnings ?? []).length > 0;
@@ -15889,13 +15743,937 @@ function reportError(e, fail) {
 }
 var isDraftError = (e) => e instanceof DraftErrors || e instanceof RenderError || e instanceof LintError || e instanceof ParseError && e.line > 0;
 
+// src/serve-core.js
+import { createHmac, createHash as createHash4, randomBytes as randomBytes3, timingSafeEqual } from "node:crypto";
+import { readFileSync as readFileSync12, writeFileSync as writeFileSync9, renameSync as renameSync5, rmSync as rmSync8, mkdirSync as mkdirSync7, watch } from "node:fs";
+import { lstat, realpath, stat } from "node:fs/promises";
+import { isIP } from "node:net";
+import { join as join15, resolve as resolve9, sep as sep7 } from "node:path";
+var HOST = "127.0.0.1";
+var TOKEN_LENGTH = 22;
+var PREFIX_OF = Object.freeze({ pages: "p", videos: "v" });
+var EVENTS = "e";
+var WORKSPACE_PAGE_PREFIX = "wp";
+var WORKSPACE_EVENTS_PREFIX = "we";
+var WORKSPACE_SAVE_PREFIX = "wr";
+var SETTLE_MS2 = 150;
+var LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
+var SANDBOX = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads";
+var HEADERS = Object.freeze({
+  "Content-Security-Policy": `frame-ancestors 'none'; ${SANDBOX}`,
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+  "Cross-Origin-Resource-Policy": "same-origin"
+});
+var STATE_DIR = "serve-state";
+var MAX_STATE_BYTES = 64 * 1024;
+var STATE_KEYS = Object.freeze(["reply", "remark"]);
+function pageToken(secret, dir, file) {
+  return createHmac("sha256", secret).update(`${dir}/${file}`).digest("base64url").slice(0, TOKEN_LENGTH);
+}
+function pageLink({ port, secret, baseUrl }, dir, file) {
+  const origin = baseUrl ?? `http://${HOST}:${port}`;
+  return `${origin}/${PREFIX_OF[dir]}/${pageToken(secret, dir, file)}/${encodeURIComponent(file)}`;
+}
+function eventLink({ secret }, file) {
+  return `/${EVENTS}/${pageToken(secret, "pages", file)}/${encodeURIComponent(file)}`;
+}
+var wsTokenScope = (wsKey, session) => `ws:${wsKey}/${session}`;
+function validWsKey(s) {
+  return typeof s === "string" && /^[a-f0-9]{12}$/.test(s);
+}
+function validSegment(s) {
+  return typeof s === "string" && !s.includes("..") && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s);
+}
+function workspacePageLink({ port, secret, baseUrl }, wsKey, session, file) {
+  const origin = baseUrl ?? `http://${HOST}:${port}`;
+  const token = pageToken(secret, wsTokenScope(wsKey, session), file);
+  return `${origin}/${WORKSPACE_PAGE_PREFIX}/${token}/${encodeURIComponent(wsKey)}/${encodeURIComponent(session)}/${encodeURIComponent(file)}`;
+}
+function workspaceEventLink({ secret }, wsKey, session, file) {
+  const token = pageToken(secret, wsTokenScope(wsKey, session), file);
+  return `/${WORKSPACE_EVENTS_PREFIX}/${token}/${encodeURIComponent(wsKey)}/${encodeURIComponent(session)}/${encodeURIComponent(file)}`;
+}
+function validFileName(name2) {
+  return typeof name2 === "string" && name2.length > 0 && name2.endsWith(".html") && !/[/\\\0]/.test(name2) && !name2.includes("..");
+}
+function tokenMatches(secret, dir, file, token) {
+  const expected = Buffer.from(pageToken(secret, dir, file));
+  const given = Buffer.from(token);
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+function hostAllowed(host, additional = []) {
+  if (LOOPBACK_HOST.test(host ?? "")) return true;
+  if (typeof host !== "string") return false;
+  const value = host.toLowerCase();
+  return additional.some((allowed) => {
+    if (value === allowed.toLowerCase()) return true;
+    if (isIP(allowed) !== 4 || !value.startsWith(allowed + ":")) return false;
+    const port = value.slice(allowed.length + 1);
+    return /^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535;
+  });
+}
+function reply(req, res, status, type, body = "") {
+  res.writeHead(status, { ...HEADERS, "Content-Type": type, "Content-Length": Buffer.byteLength(body) });
+  res.end(req.method === "HEAD" ? void 0 : body);
+}
+var notFound = (req, res) => reply(req, res, 404, "text/plain; charset=utf-8", "Not found\n");
+async function readJsonBody(req, res, maxBytes = MAX_STATE_BYTES) {
+  const type = (req.headers["content-type"] ?? "").toLowerCase();
+  if (!type.startsWith("application/json")) {
+    reply(req, res, 415, "text/plain; charset=utf-8", "Unsupported media type\n");
+    return null;
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    chunks.push(chunk);
+    if (size > maxBytes) {
+      res.setHeader("Connection", "close");
+      reply(req, res, 413, "text/plain; charset=utf-8", "State too large\n");
+      return null;
+    }
+  }
+  const body = Buffer.concat(chunks).toString("utf8");
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    reply(req, res, 400, "text/plain; charset=utf-8", "Invalid JSON\n");
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    reply(req, res, 400, "text/plain; charset=utf-8", "Invalid JSON\n");
+    return null;
+  }
+  return parsed;
+}
+async function resolvePage(home, dir, file, pages = resolve9(home, "pages")) {
+  try {
+    const root = await realpath(dir === "pages" ? pages : join15(home, dir));
+    const path = join15(root, file);
+    if (!(await lstat(path)).isFile()) return null;
+    const real = await realpath(path);
+    return real.startsWith(root + sep7) ? real : null;
+  } catch {
+    return null;
+  }
+}
+async function resolveWorkspacePage(wsRoot, session, file, env = process.env) {
+  try {
+    if (!wsRoot || typeof wsRoot !== "string") return null;
+    if (!validSegment(session) || !validFileName(file) || file === ".html") return null;
+    const rootPath = resolve9(wsRoot);
+    if (isExcludedWorkspaceRoot(rootPath, env)) return null;
+    const rootStat = await lstat(rootPath);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+    const realRoot = await realpath(rootPath);
+    if (isExcludedWorkspaceRoot(realRoot, env)) return null;
+    const wsDirPath = join15(realRoot, ".answer-me-with-html");
+    const wsDirStat = await lstat(wsDirPath);
+    if (wsDirStat.isSymbolicLink() || !wsDirStat.isDirectory()) return null;
+    const realWsDir = await realpath(wsDirPath);
+    const rootPrefix = realRoot.endsWith(sep7) ? realRoot : realRoot + sep7;
+    if (!realWsDir.startsWith(rootPrefix)) return null;
+    const sessionPath = join15(realWsDir, session);
+    const sessionStat = await lstat(sessionPath);
+    if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) return null;
+    const realSession = await realpath(sessionPath);
+    if (!realSession.startsWith(realWsDir + sep7)) return null;
+    const targetPath = join15(realSession, file);
+    const targetStat = await lstat(targetPath);
+    if (targetStat.isSymbolicLink() || !targetStat.isFile()) return null;
+    const realFile = await realpath(targetPath);
+    return realFile.startsWith(realSession + sep7) ? realFile : null;
+  } catch {
+    return null;
+  }
+}
+async function pageVersionForFile(filePath) {
+  try {
+    const s = await stat(filePath);
+    return `${s.mtimeMs}:${s.size}:${s.ino}`;
+  } catch {
+    return null;
+  }
+}
+async function pageVersion(home, file, pages = resolve9(home, "pages")) {
+  const real = await resolvePage(home, "pages", file, pages);
+  return real ? pageVersionForFile(real) : null;
+}
+var stateFile = (home, token) => join15(home, STATE_DIR, `${createHash4("sha256").update(token).digest("hex")}.json`);
+function readServeState(home, token) {
+  try {
+    const record2 = JSON.parse(readFileSync12(stateFile(home, token), "utf8"));
+    return record2 && typeof record2 === "object" ? record2 : null;
+  } catch {
+    return null;
+  }
+}
+function writeServeState(home, token, record2) {
+  const dir = join15(home, STATE_DIR);
+  mkdirSync7(dir, { recursive: true, mode: 448 });
+  const path = stateFile(home, token);
+  const tmp = `${path}.${process.pid}.${randomBytes3(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync9(tmp, `${JSON.stringify(record2)}
+`, { mode: 384, flag: "wx" });
+    renameSync5(tmp, path);
+  } finally {
+    rmSync8(tmp, { force: true });
+  }
+}
+function restorable(record2, version) {
+  if (!record2 || version === null || record2.version !== version) return null;
+  const state = Object.fromEntries(STATE_KEYS.filter((k) => record2[k] !== void 0).map((k) => [k, record2[k]]));
+  return Object.keys(state).length ? state : null;
+}
+function withLiveReload(html, eventPath, serve, broker) {
+  const { ui } = resolveLanguage({ declared: readPage(html).lang });
+  const script = `<script data-live="${esc(JSON.stringify({ url: eventPath, ui: ui.live }))}">${LIVE_SCRIPT_BODY}</script>
+`;
+  const attrs = [
+    serve ? ` data-am-save="${esc(serve.save)}"${serve.state ? ` data-am-state="${esc(JSON.stringify(serve.state))}"` : ""}` : "",
+    broker ? ` data-am-broker="${esc(JSON.stringify(broker))}"` : ""
+  ].join("");
+  const withState = attrs && /<body\b[^>]*>/i.test(html) ? html.replace(/(<body\b)([^>]*)>/i, (_m, tag, own) => `${tag}${own}${attrs}>`) : html;
+  const at3 = withState.search(/<\/body>(?![\s\S]*<\/body>)/i);
+  return at3 === -1 ? withState + script : withState.slice(0, at3) + script + withState.slice(at3);
+}
+function liveStreams(home, pages = resolve9(home, "pages")) {
+  const channels = /* @__PURE__ */ new Map();
+  const normKey = (dir) => process.platform === "win32" ? resolve9(dir).toLowerCase() : resolve9(dir);
+  const createChannel = (channelKey, watchDir, versionFn, pruneOnIdle) => {
+    const streams = /* @__PURE__ */ new Map();
+    const seen = /* @__PURE__ */ new Map();
+    let watcher = null;
+    let timer = null;
+    let running = false;
+    let again = false;
+    let opening = 0;
+    const stopWatching = () => {
+      clearTimeout(timer);
+      timer = null;
+      watcher?.close();
+      watcher = null;
+    };
+    const stopIfIdle = () => {
+      if (streams.size === 0 && opening === 0) {
+        stopWatching();
+        if (pruneOnIdle) channels.delete(channelKey);
+      }
+    };
+    const compare = async () => {
+      for (const [file, open] of streams) {
+        const now = await versionFn(file);
+        if (now === null || now === seen.get(file)) continue;
+        seen.set(file, now);
+        for (const res of open) if (!res.writableEnded) res.write("event: changed\ndata: changed\n\n");
+      }
+    };
+    const run2 = async () => {
+      timer = null;
+      if (running) {
+        again = true;
+        return;
+      }
+      running = true;
+      try {
+        do {
+          again = false;
+          await compare();
+        } while (again);
+      } catch {
+      } finally {
+        running = false;
+      }
+    };
+    const settle3 = () => {
+      clearTimeout(timer);
+      timer = setTimeout(run2, SETTLE_MS2);
+    };
+    const startWatching = () => {
+      if (watcher) return;
+      try {
+        watcher = watch(watchDir, settle3);
+      } catch {
+        return;
+      }
+      watcher.on("error", stopWatching);
+    };
+    return {
+      // The headers go out only after the page's version is recorded, so a change right after the stream opens is not missed.
+      async open(file, res, headers) {
+        startWatching();
+        opening += 1;
+        let now;
+        try {
+          now = await versionFn(file);
+        } finally {
+          opening -= 1;
+        }
+        if (res.destroyed) return stopIfIdle();
+        if (!streams.has(file)) {
+          streams.set(file, /* @__PURE__ */ new Set());
+          seen.set(file, now);
+        }
+        streams.get(file).add(res);
+        res.on("close", () => {
+          const open = streams.get(file);
+          open?.delete(res);
+          if (open?.size === 0) {
+            streams.delete(file);
+            seen.delete(file);
+          }
+          stopIfIdle();
+        });
+        res.writeHead(200, headers);
+        res.write(": open\n\n");
+      },
+      close() {
+        stopWatching();
+        for (const open of streams.values()) for (const res of open) res.end();
+        streams.clear();
+        seen.clear();
+      }
+    };
+  };
+  const defaultKey = "default";
+  const defaultChannel = createChannel(defaultKey, pages, (file) => pageVersion(home, file, pages), false);
+  channels.set(defaultKey, defaultChannel);
+  const dirFileVersion = async (watchDir, file) => {
+    try {
+      const dirStat = await lstat(watchDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+      const root = await realpath(watchDir);
+      const target = join15(root, file);
+      const fileStat = await lstat(target);
+      if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
+      const real = await realpath(target);
+      const prefix = root.endsWith(sep7) ? root : root + sep7;
+      return real.startsWith(prefix) ? pageVersionForFile(real) : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    open(file, res, headers) {
+      return defaultChannel.open(file, res, headers);
+    },
+    openInDir(dir, file, res, headers) {
+      const resolvedDir = resolve9(dir);
+      const key = `dir:${normKey(resolvedDir)}`;
+      let ch = channels.get(key);
+      if (!ch) {
+        ch = createChannel(key, resolvedDir, (f2) => dirFileVersion(resolvedDir, f2), true);
+        channels.set(key, ch);
+      }
+      return ch.open(file, res, headers);
+    },
+    close() {
+      for (const ch of channels.values()) ch.close();
+      channels.clear();
+      channels.set(defaultKey, defaultChannel);
+    }
+  };
+}
+
+// src/mcp-state.js
+var WS_DIR_NAME2 = ".answer-me-with-html";
+var SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+var normalizeForCompare3 = (p) => process.platform === "win32" ? resolve10(p).toLowerCase() : resolve10(p);
+var samePath4 = (a, b) => normalizeForCompare3(a) === normalizeForCompare3(b);
+function isRealDir(p) {
+  const info = lstatSync7(p, { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
+}
+function isRealFile(p) {
+  const info = lstatSync7(p, { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isFile());
+}
+function globalPageFolders(env = process.env, config = null) {
+  const folders = [resolve10(pagesDir(env, config ?? void 0))];
+  try {
+    const tmp = checkedTempHome({ env });
+    if (tmp) {
+      const tmpPages = resolve10(tmp, "pages");
+      if (!folders.some((f2) => samePath4(f2, tmpPages))) folders.push(tmpPages);
+    }
+  } catch {
+  }
+  return folders;
+}
+function validWorkspacePagesRoot(wsRoot, env) {
+  if (!wsRoot || typeof wsRoot !== "string" || !wsRoot.trim()) return null;
+  const root = resolve10(wsRoot);
+  if (isExcludedWorkspaceRoot(root, env)) return null;
+  const rootInfo = lstatSync7(root, { throwIfNoEntry: false });
+  if (rootInfo && (rootInfo.isSymbolicLink() || !rootInfo.isDirectory())) return null;
+  const pagesRoot = join16(root, WS_DIR_NAME2);
+  const pagesInfo = lstatSync7(pagesRoot, { throwIfNoEntry: false });
+  if (pagesInfo && (pagesInfo.isSymbolicLink() || !pagesInfo.isDirectory())) return null;
+  return { root, pagesRoot };
+}
+function candidateWorkspaceRoots(env = process.env, { workspaceRoot, includeIndexed = true } = {}) {
+  const roots = [];
+  const pushUnique = (rawRoot) => {
+    const valid = validWorkspacePagesRoot(rawRoot, env);
+    if (!valid) return;
+    if (!roots.some((r) => samePath4(r.root, valid.root))) roots.push(valid);
+  };
+  if (workspaceRoot) pushUnique(workspaceRoot);
+  if (includeIndexed) {
+    for (const entry of readWorkspaceIndex(env)) pushUnique(entry.root);
+  }
+  return roots;
+}
+function normalizePageId(raw) {
+  const clean3 = String(raw ?? "").trim().replace(/\\/g, "/").replace(/\.html$/i, "");
+  if (!clean3 || clean3.includes("..")) return null;
+  const parts = clean3.split("/");
+  if (parts.length > 2) return null;
+  if (parts.some((p) => !SEGMENT_RE.test(p))) return null;
+  return clean3;
+}
+function findPageById(rawId, env = process.env, config = null, { workspaceRoot, filePath } = {}) {
+  const id = normalizePageId(rawId);
+  if (!id) return null;
+  if (typeof filePath === "string" && filePath.trim() !== "") {
+    const resolved = resolve10(filePath);
+    if (id.includes("/")) {
+      const ws = workspaceRootFromPagePath(resolved, env);
+      if (!ws || !isRealFile(resolved)) return null;
+      const actualId = normalizePageId(`${ws.session}/${basename7(ws.fileName, ".html")}`);
+      return actualId === id ? { pageId: id, filePath: resolved, workspaceRoot: ws.workspaceRoot } : null;
+    }
+    const parent = dirname6(resolved);
+    if (!globalPageFolders(env, config).some((f2) => samePath4(f2, parent))) return null;
+    if (!isRealDir(parent) || !isRealFile(resolved)) return null;
+    return normalizePageId(basename7(resolved)) === id ? { pageId: id, filePath: resolved, workspaceRoot: null } : null;
+  }
+  if (id.includes("/")) {
+    const [session, stem] = id.split("/");
+    for (const { pagesRoot } of candidateWorkspaceRoots(env, { workspaceRoot, includeIndexed: true })) {
+      const candidate = join16(pagesRoot, session, `${stem}.html`);
+      if (!inside(pagesRoot, candidate)) continue;
+      const ws = workspaceRootFromPagePath(candidate, env);
+      if (!ws || !isRealFile(candidate)) continue;
+      return { pageId: id, filePath: resolve10(candidate), workspaceRoot: ws.workspaceRoot };
+    }
+    return null;
+  }
+  const filename = `${id}.html`;
+  for (const folder of globalPageFolders(env, config)) {
+    if (!isRealDir(folder)) continue;
+    const candidate = join16(folder, filename);
+    if (!inside(folder, candidate)) continue;
+    if (isRealFile(candidate)) return { pageId: id, filePath: candidate, workspaceRoot: null };
+  }
+  return null;
+}
+
+// src/serve.js
+import { createServer } from "node:http";
+import { connect as connect2, isIP as isIP2 } from "node:net";
+import { spawnSync as spawnSync3 } from "node:child_process";
+import { networkInterfaces, uptime } from "node:os";
+import { randomBytes as randomBytes4 } from "node:crypto";
+import { readFileSync as readFileSync14, writeFileSync as writeFileSync10, renameSync as renameSync6, rmSync as rmSync9, lstatSync as lstatSync8, existsSync as existsSync9, openSync as openSync3, fstatSync, closeSync as closeSync3, linkSync, constants as fsConstants } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join as join17, resolve as resolve11, dirname as dirname7, basename as basename8 } from "node:path";
+var DEFAULT_PORT = 8765;
+var LAN_BIND = "0.0.0.0";
+var PREFIX2 = Object.freeze({ p: "pages", v: "videos" });
+var EVENTS2 = "e";
+var SAVE = "r";
+var samePath5 = (a, b) => process.platform === "win32" ? resolve11(a).toLowerCase() === resolve11(b).toLowerCase() : resolve11(a) === resolve11(b);
+function lanRank(address) {
+  const [a, b] = address.split(".").map(Number);
+  if (a === 192 && b === 168) return 0;
+  if (a === 10) return 1;
+  if (a === 172 && b >= 16 && b <= 31) return 2;
+  return 3;
+}
+var compareOctets = (x2, y2) => {
+  const [p, q2] = [x2, y2].map((address) => address.split(".").map(Number));
+  const i = p.findIndex((n, k) => n !== q2[k]);
+  return i === -1 ? 0 : p[i] - q2[i];
+};
+function lanIPv4Addresses(interfaces = networkInterfaces()) {
+  return [...new Set(Object.values(interfaces).flatMap((entries) => entries ?? []).filter(({ address, family, internal }) => (family === "IPv4" || family === 4) && !internal && isIP2(address) === 4 && address !== LAN_BIND && !address.startsWith("127.") && !address.startsWith("169.254.")).map(({ address }) => address))].sort((x2, y2) => lanRank(x2) - lanRank(y2) || compareOctets(x2, y2));
+}
+function publicUrlOrigin(input) {
+  const error = () => new ServeError("--public-url must be an http:// or https:// origin without a path, credentials, query or fragment");
+  if (typeof input !== "string" || !/^https?:\/\/[^\s/?#]+\/?$/i.test(input)) throw error();
+  let url;
+  try {
+    url = new URL(input);
+  } catch {
+    throw error();
+  }
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash || !url.hostname || url.hostname === LAN_BIND) throw error();
+  return url.origin;
+}
+var TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+function readTailscaleStatus(run2 = (cmd) => spawnSync3(cmd, ["status", "--json"], { encoding: "utf8", timeout: 5e3, env: { ...process.env, TAILSCALE_BE_CLI: "1" } })) {
+  let result = run2("tailscale");
+  if (result.error?.code === "ENOENT" && process.platform === "darwin" && existsSync9(TAILSCALE_APP)) result = run2(TAILSCALE_APP);
+  if (result.error?.code === "ENOENT") {
+    throw new ServeError("--tailscale needs the tailscale CLI: install Tailscale (https://tailscale.com/download) and make sure `tailscale` is on PATH");
+  }
+  if (result.error || result.status !== 0) {
+    const why = result.error?.message ?? (result.stderr || "").trim().split("\n")[0] ?? "";
+    throw new ServeError(`tailscale status failed${why ? `: ${why}` : ""}`);
+  }
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    throw new ServeError("Cannot parse the output of tailscale status --json");
+  }
+}
+function tailscaleTarget(status) {
+  const state = status?.BackendState;
+  if (state !== "Running") {
+    throw new ServeError(`Tailscale is not running (state: ${state ?? "unknown"}); run \`tailscale up\` first`);
+  }
+  const address = (status.Self?.TailscaleIPs ?? []).find((ip) => isIP2(ip) === 4);
+  if (!address) throw new ServeError("This machine has no Tailscale IPv4 address; check `tailscale status`");
+  const dns = typeof status.Self?.DNSName === "string" ? status.Self.DNSName.replace(/\.$/, "") : "";
+  return { address, host: status.CurrentTailnet?.MagicDNSEnabled === true && dns ? dns : address };
+}
+var ServeError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ServeError";
+  }
+};
+var SECRET_PATTERN = /^[0-9a-f]{64}$/;
+function loadSecret(secretFile) {
+  if (secretFile === void 0) return randomBytes4(32).toString("hex");
+  try {
+    if (fsConstants.O_NOFOLLOW === void 0 && lstatSync8(secretFile).isSymbolicLink()) {
+      throw new ServeError("--secret-file must not be a symbolic link");
+    }
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    const fd = openSync3(secretFile, flags);
+    try {
+      const mode = fstatSync(fd);
+      if (!mode.isFile()) throw new ServeError("--secret-file must be a regular file");
+      if (process.platform !== "win32" && mode.mode & 36) throw new ServeError("--secret-file must not be readable by group or others");
+      const secret = readFileSync14(fd, "utf8");
+      if (!SECRET_PATTERN.test(secret)) throw new ServeError("--secret-file must contain exactly 64 lowercase hex characters");
+      return secret;
+    } finally {
+      closeSync3(fd);
+    }
+  } catch (e) {
+    if (e instanceof ServeError) throw e;
+    if (e?.code !== "ENOENT") throw new ServeError(`Cannot read --secret-file: ${e.message}`);
+    const secret = randomBytes4(32).toString("hex");
+    const tmp = `${secretFile}.${process.pid}.${randomBytes4(16).toString("hex")}.tmp`;
+    try {
+      writeFileSync10(tmp, secret, { mode: 384, flag: "wx" });
+      try {
+        linkSync(tmp, secretFile);
+      } catch (publishError) {
+        if (publishError?.code === "EEXIST") return loadSecret(secretFile);
+        throw publishError;
+      }
+      return secret;
+    } catch (writeError) {
+      if (writeError instanceof ServeError) throw writeError;
+      throw new ServeError(`Cannot create --secret-file: ${writeError.message}`);
+    } finally {
+      rmSync9(tmp, { force: true });
+    }
+  }
+}
+var infoPath = (home) => join17(home, "serve.json");
+function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+var BOOT_SLACK_MS = 5e3;
+var bootedBefore = (startedAt) => startedAt < Date.now() - uptime() * 1e3 - BOOT_SLACK_MS;
+function readServeInfo(home) {
+  try {
+    const info = JSON.parse(readFileSync14(infoPath(home), "utf8"));
+    const validBase = info?.baseUrl === void 0 || typeof info.baseUrl === "string" && publicUrlOrigin(info.baseUrl) === info.baseUrl;
+    const validWorkspaces = info?.workspaces === void 0 || Array.isArray(info.workspaces) && info.workspaces.every((w) => typeof w === "string" && w.trim().length > 0);
+    const ok = info && Number.isInteger(info.port) && typeof info.secret === "string" && info.secret.length > 0 && Number.isFinite(info.startedAt) && !bootedBefore(info.startedAt) && alive(info.pid) && validBase && validWorkspaces;
+    const host = isIP2(info.host) ? info.host : void 0;
+    return ok ? {
+      pid: info.pid,
+      port: info.port,
+      secret: info.secret,
+      baseUrl: info.baseUrl,
+      host,
+      ...Array.isArray(info.workspaces) ? { workspaces: info.workspaces } : {}
+    } : null;
+  } catch {
+    return null;
+  }
+}
+function serveLink(home, file, pages = resolve11(home, "pages"), { env = process.env } = {}) {
+  try {
+    const info = readServeInfo(home);
+    if (!info) return null;
+    const path = resolve11(file);
+    const dir = [["pages", resolve11(pages)], ["videos", resolve11(home, "videos")]].find(([, root]) => samePath5(dirname7(path), root))?.[0];
+    const name2 = basename8(path);
+    if (dir && validFileName(name2)) return pageLink(info, dir, name2);
+    const ws = workspaceRootFromPagePath(path, env);
+    if (!ws || !validSegment(ws.session) || !validFileName(ws.fileName)) return null;
+    if (Array.isArray(info.workspaces) && !info.workspaces.some((w) => samePath5(w, ws.workspaceRoot))) return null;
+    return workspacePageLink(info, workspaceKey(ws.workspaceRoot), ws.session, ws.fileName);
+  } catch {
+    return null;
+  }
+}
+function writeInfo(home, info) {
+  ensureHome(home);
+  const tmp = `${infoPath(home)}.${process.pid}.tmp`;
+  try {
+    rmSync9(tmp, { force: true });
+    writeFileSync10(tmp, `${JSON.stringify(info)}
+`, { mode: 384, flag: "wx" });
+    renameSync6(tmp, infoPath(home));
+  } finally {
+    rmSync9(tmp, { force: true });
+  }
+}
+function removeInfo(home, secret, port) {
+  try {
+    const info = JSON.parse(readFileSync14(infoPath(home), "utf8"));
+    if (info.secret === secret && info.port === port) rmSync9(infoPath(home), { force: true });
+  } catch {
+  }
+}
+var STATE_ALLOW = "PUT, OPTIONS";
+var stateCors = () => ({
+  "Access-Control-Allow-Origin": "null",
+  "Access-Control-Allow-Methods": STATE_ALLOW,
+  "Access-Control-Allow-Headers": "content-type",
+  "Access-Control-Max-Age": "600"
+});
+async function persistServeState(req, res, home, token, version, file, cors) {
+  const patch = await readJsonBody(req, res, MAX_STATE_BYTES);
+  if (!patch) return;
+  const part = Object.fromEntries(STATE_KEYS.filter((k) => patch[k] !== void 0).map((k) => [k, patch[k]]));
+  if (!Object.keys(part).length) return reply(req, res, 400, "text/plain; charset=utf-8", "Nothing to save\n");
+  const previous = readServeState(home, token);
+  const base = previous && previous.version === version ? previous : {};
+  const next = { ...base, ...part, version, file };
+  if (Buffer.byteLength(`${JSON.stringify(next)}
+`) > MAX_STATE_BYTES) {
+    return reply(req, res, 413, "text/plain; charset=utf-8", "State too large\n");
+  }
+  try {
+    writeServeState(home, token, next);
+  } catch {
+    return reply(req, res, 500, "text/plain; charset=utf-8", "Cannot save the state\n");
+  }
+  res.writeHead(204, { ...HEADERS, ...cors });
+  return res.end();
+}
+async function saveState(req, res, home, secret, file, token, version) {
+  const cors = stateCors();
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, { ...HEADERS, ...cors, Allow: STATE_ALLOW });
+    return res.end();
+  }
+  if (req.method !== "PUT") {
+    res.setHeader("Allow", STATE_ALLOW);
+    return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
+  }
+  const { origin, "sec-fetch-dest": dest } = req.headers;
+  if (origin !== void 0 && origin !== "null" || dest !== void 0 && dest !== "empty") return notFound(req, res);
+  if (!tokenMatches(secret, "pages", file, token) || version === null) return notFound(req, res);
+  return await persistServeState(req, res, home, token, version, file, cors);
+}
+async function handleWorkspaceRoute(req, res, parts, { home, secret, live, workspaceRoots, env, cwd }) {
+  const [, prefix, token, rawWsKey, rawSession, rawFile] = parts;
+  if (![WORKSPACE_PAGE_PREFIX, WORKSPACE_EVENTS_PREFIX, WORKSPACE_SAVE_PREFIX].includes(prefix)) {
+    return notFound(req, res);
+  }
+  let wsKey;
+  let session;
+  let file;
+  try {
+    wsKey = decodeURIComponent(rawWsKey);
+    session = decodeURIComponent(rawSession);
+    file = decodeURIComponent(rawFile);
+  } catch {
+    return notFound(req, res);
+  }
+  if (!token || !validWsKey(wsKey) || !validSegment(session) || !validFileName(file) || file === ".html") {
+    return notFound(req, res);
+  }
+  if (!tokenMatches(secret, wsTokenScope(wsKey, session), file, token)) {
+    return notFound(req, res);
+  }
+  const resolveWsRoot = () => {
+    if (workspaceRoots.length > 0) {
+      return workspaceRoots.find((root) => !isExcludedWorkspaceRoot(root, env) && workspaceKey(root) === wsKey) ?? null;
+    }
+    const cwdRoot = resolveWorkspaceRoot({ cwd, env });
+    return workspaceForKey(wsKey, env, cwdRoot ? [cwdRoot] : []);
+  };
+  if (prefix === WORKSPACE_SAVE_PREFIX) {
+    const cors = stateCors();
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { ...HEADERS, ...cors, Allow: STATE_ALLOW });
+      return res.end();
+    }
+    if (req.method !== "PUT") {
+      res.setHeader("Allow", STATE_ALLOW);
+      return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
+    }
+    const { origin, "sec-fetch-dest": dest2 } = req.headers;
+    if (origin !== void 0 && origin !== "null" || dest2 !== void 0 && dest2 !== "empty") {
+      return notFound(req, res);
+    }
+    const wsRoot2 = resolveWsRoot();
+    if (!wsRoot2) return notFound(req, res);
+    const real2 = await resolveWorkspacePage(wsRoot2, session, file, env);
+    if (!real2) return notFound(req, res);
+    const version2 = await pageVersionForFile(real2);
+    if (version2 === null) return notFound(req, res);
+    return await persistServeState(req, res, home, token, version2, file, cors);
+  }
+  if (prefix === WORKSPACE_EVENTS_PREFIX) {
+    if (req.method !== "GET") {
+      res.setHeader("Allow", "GET");
+      return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
+    }
+    const { origin, "sec-fetch-dest": dest2 } = req.headers;
+    if (origin !== void 0 && origin !== "null" || dest2 !== void 0 && dest2 !== "empty") {
+      return notFound(req, res);
+    }
+    const wsRoot2 = resolveWsRoot();
+    if (!wsRoot2) return notFound(req, res);
+    const real2 = await resolveWorkspacePage(wsRoot2, session, file, env);
+    if (!real2) return notFound(req, res);
+    return live.openInDir(dirname7(real2), file, res, {
+      ...HEADERS,
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Access-Control-Allow-Origin": "null"
+    });
+  }
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.setHeader("Allow", "GET, HEAD");
+    return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
+  }
+  const dest = req.headers["sec-fetch-dest"];
+  if (dest !== void 0 && dest !== "document") return notFound(req, res);
+  const wsRoot = resolveWsRoot();
+  if (!wsRoot) return notFound(req, res);
+  const real = await resolveWorkspacePage(wsRoot, session, file, env);
+  if (!real) return notFound(req, res);
+  const html = await readFile(real);
+  const page = LOOPBACK_HOST.test(req.headers.host) ? html.toString("utf8") : withoutUpdateNotice(html.toString("utf8"));
+  const version = await pageVersionForFile(real);
+  const body = withLiveReload(page, workspaceEventLink({ secret }, wsKey, session, file), {
+    save: `/${WORKSPACE_SAVE_PREFIX}/${token}/${encodeURIComponent(wsKey)}/${encodeURIComponent(session)}/${encodeURIComponent(file)}`,
+    state: restorable(readServeState(home, token), version) ?? void 0
+  });
+  return reply(req, res, 200, "text/html; charset=utf-8", body);
+}
+async function openEvents(req, res, home, file, live, pages = resolve11(home, "pages")) {
+  if (req.method !== "GET") {
+    res.setHeader("Allow", "GET");
+    return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
+  }
+  const { origin, "sec-fetch-dest": dest } = req.headers;
+  if (origin !== void 0 && origin !== "null" || dest !== void 0 && dest !== "empty") return notFound(req, res);
+  if (!await resolvePage(home, "pages", file, pages)) return notFound(req, res);
+  return live.open(file, res, { ...HEADERS, "Content-Type": "text/event-stream; charset=utf-8", "Access-Control-Allow-Origin": "null" });
+}
+function handler(home, secret, allowedHosts, live, pages = resolve11(home, "pages"), workspaceContext = {}) {
+  const { workspaceRoots = [], env = process.env, cwd = process.cwd() } = workspaceContext;
+  return async (req, res) => {
+    try {
+      if (!hostAllowed(req.headers.host, allowedHosts)) return notFound(req, res);
+      const parts = req.url.split(/[?#]/)[0].split("/");
+      if (parts.length === 6 && parts[0] === "") {
+        return await handleWorkspaceRoute(req, res, parts, { home, secret, live, workspaceRoots, env, cwd });
+      }
+      if (parts.length !== 4 || parts[0] !== "") return notFound(req, res);
+      const [, prefix, token, raw] = parts;
+      let file;
+      try {
+        file = decodeURIComponent(raw);
+      } catch {
+        return notFound(req, res);
+      }
+      if (!validFileName(file)) return notFound(req, res);
+      if (prefix === SAVE) {
+        const version = await pageVersion(home, file, pages);
+        if (!token) return notFound(req, res);
+        return await saveState(req, res, home, secret, file, token, version);
+      }
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.setHeader("Allow", "GET, HEAD");
+        return reply(req, res, 405, "text/plain; charset=utf-8", "Method not allowed\n");
+      }
+      const events = prefix === EVENTS2;
+      const dir = events ? "pages" : Object.hasOwn(PREFIX2, prefix) ? PREFIX2[prefix] : void 0;
+      if (!dir || !token) return notFound(req, res);
+      if (!tokenMatches(secret, dir, file, token)) return notFound(req, res);
+      if (events) return await openEvents(req, res, home, file, live, pages);
+      const dest = req.headers["sec-fetch-dest"];
+      if (dest !== void 0 && dest !== "document") return notFound(req, res);
+      const real = await resolvePage(home, dir, file, pages);
+      if (!real) return notFound(req, res);
+      const html = await readFile(real);
+      const page = LOOPBACK_HOST.test(req.headers.host) ? html.toString("utf8") : withoutUpdateNotice(html.toString("utf8"));
+      const body = dir === "pages" ? withLiveReload(page, eventLink({ secret }, file), {
+        save: `/${SAVE}/${token}/${encodeURIComponent(file)}`,
+        state: restorable(readServeState(home, token), await pageVersion(home, file, pages)) ?? void 0
+      }) : page;
+      return reply(req, res, 200, "text/html; charset=utf-8", body);
+    } catch {
+      return notFound(req, res);
+    }
+  };
+}
+function listening(port, host = HOST, timeout = 500) {
+  return new Promise((done) => {
+    const socket = connect2({ host, port });
+    const end = (up) => {
+      socket.destroy();
+      done(up);
+    };
+    socket.setTimeout(timeout, () => end(false));
+    socket.once("connect", () => end(true));
+    socket.once("error", () => end(false));
+  });
+}
+async function startServer({
+  home,
+  port = DEFAULT_PORT,
+  lan = false,
+  publicUrl,
+  lanAddresses,
+  secretFile,
+  tailscale = false,
+  tailscaleStatus,
+  bindHost,
+  pagesDir: pagesDir2 = resolve11(home, "pages"),
+  workspaceDirs = [],
+  env = process.env,
+  cwd = process.cwd()
+}) {
+  const resolvedWorkspaces = [];
+  for (const rawDir of workspaceDirs ?? []) {
+    if (!rawDir || typeof rawDir !== "string" || !rawDir.trim()) {
+      throw new ServeError("--workspace needs a valid project directory path");
+    }
+    const root = resolveWorkspaceRoot({ projectDir: rawDir, cwd, env });
+    if (!root) {
+      throw new ServeError(`--workspace must be an existing non-excluded project directory: ${rawDir}`);
+    }
+    if (!resolvedWorkspaces.some((w) => samePath5(w, root))) resolvedWorkspaces.push(root);
+  }
+  const addresses = lan ? lanAddresses ?? lanIPv4Addresses() : [];
+  if (lan && (!addresses.length || addresses.some((address) => isIP2(address) !== 4 || address === LAN_BIND || address.startsWith("127.")))) {
+    throw new ServeError("--lan needs at least one active non-loopback IPv4 interface");
+  }
+  const publicOrigin = publicUrl === void 0 ? null : publicUrlOrigin(publicUrl);
+  if (tailscale && (lan || publicOrigin)) throw new ServeError("--tailscale cannot be combined with --lan or --public-url");
+  const tail = tailscale ? tailscaleTarget(tailscaleStatus ? tailscaleStatus() : readTailscaleStatus()) : null;
+  const listenHost = tail ? bindHost ?? tail.address : lan ? LAN_BIND : HOST;
+  const allowedHosts = [...addresses, ...publicOrigin ? [new URL(publicOrigin).host] : [], ...tail ? [tail.address, tail.host] : []];
+  const running = readServeInfo(home);
+  if (running && await listening(running.port, running.host)) throw new ServeError(`am serve is already running on ${running.baseUrl ?? `http://${HOST}:${running.port}`} (pid ${running.pid}); stop it first`);
+  if (tail && !secretFile) ensureHome(home);
+  const secret = loadSecret(secretFile ?? (tail ? join17(home, "serve-secret") : void 0));
+  const live = liveStreams(home, pagesDir2);
+  const server = createServer(handler(home, secret, allowedHosts, live, pagesDir2, { workspaceRoots: resolvedWorkspaces, env, cwd }));
+  await new Promise((done, fail) => {
+    server.once("error", (e) => fail(e.code === "EADDRINUSE" ? new ServeError(`Port ${port} is already in use; pick another with am serve --port <n>`) : tail && e.code === "EADDRNOTAVAIL" ? new ServeError(`Cannot listen on ${listenHost}: Tailscale in userspace-networking mode has no interface for it. For tailnet devices, run \`tailscale serve --bg ${port}\` and am serve --public-url https://<machine>.<tailnet>.ts.net; --lan reaches only the local network`) : e));
+    server.listen(port, listenHost, done);
+  });
+  const actual = server.address().port;
+  if (tail) allowedHosts.push(`${tail.host}:${actual}`);
+  const baseUrl = publicOrigin ?? (tail ? new URL(`http://${tail.host}:${actual}`).origin : `http://${lan ? addresses[0] : HOST}:${actual}`);
+  try {
+    writeInfo(home, {
+      pid: process.pid,
+      port: actual,
+      secret,
+      startedAt: Date.now(),
+      baseUrl,
+      ...tail ? { host: listenHost } : {},
+      ...resolvedWorkspaces.length ? { workspaces: resolvedWorkspaces } : {}
+    });
+  } catch (e) {
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+    throw new ServeError(`Cannot save serve.json; server stopped: ${e.message}`);
+  }
+  let closed;
+  const close = () => {
+    closed ??= new Promise((done) => {
+      removeInfo(home, secret, actual);
+      live.close();
+      server.close(() => done());
+      server.closeAllConnections();
+    });
+    return closed;
+  };
+  return { port: actual, secret, close, baseUrl, addresses, lan, tailscale: !!tail, workspaces: resolvedWorkspaces, secretPath: tail && !secretFile ? join17(home, "serve-secret") : secretFile };
+}
+async function runServe({ home, port, lan = false, publicUrl, secretFile, tailscale = false, pagesDir: pagesDir2, workspaceDirs = [], env = process.env, cwd = process.cwd(), print, fail }) {
+  let srv;
+  try {
+    srv = await startServer({ home, port, lan, publicUrl, secretFile, tailscale, pagesDir: pagesDir2, workspaceDirs, env, cwd });
+  } catch (e) {
+    if (!(e instanceof ServeError)) throw e;
+    fail(`\u2717 ${e.message}`);
+    return 1;
+  }
+  return new Promise((done) => {
+    const stop = () => srv.close().then(() => done(0));
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    process.once("SIGHUP", stop);
+    process.once("exit", () => removeInfo(home, srv.secret, srv.port));
+    if (srv.tailscale) {
+      print(`Serving pages on ${srv.baseUrl} on your tailnet only (Ctrl-C to stop). am render prints a link for each page.`);
+      print(`Links stay valid across restarts. To revoke every link, stop the server, delete ${srv.secretPath} and start it again.`);
+    } else if (lan) {
+      print(`Serving pages on ${LAN_BIND}:${srv.port} (Ctrl-C to stop). am render prints a link for each page.`);
+      print("WARNING: --lan exposes this port on every IPv4 interface, without built-in TLS. A page link is a secret: use a trusted LAN or an HTTPS reverse proxy.");
+      for (const address of srv.addresses) print(`LAN address: http://${address}:${srv.port}`);
+    } else {
+      print(`Serving pages on http://${HOST}:${srv.port} (Ctrl-C to stop). am render prints a link for each page.`);
+      if (!publicUrl) print(`Reaching it from another computer: run ssh -L ${srv.port}:${HOST}:${srv.port} user@host there, then open the links in its browser.`);
+    }
+    if (srv.workspaces.length) print(`Workspace scope: ${srv.workspaces.join(", ")}`);
+    if (publicUrl) {
+      print(`Public link origin: ${srv.baseUrl}`);
+      if (srv.baseUrl.startsWith("http://")) print("WARNING: --public-url uses HTTP; links and their capability tokens are not encrypted in transit.");
+    }
+  });
+}
+
 // src/cli.js
 var USAGE = `Answer me with HTML ${VERSION} \u2014 renders a Markdown draft into a single-file HTML explainer page
 
 Usage:
-  am render <file|->  [-o <file>] [--replace <page>] [--no-open] [--theme ${["auto", ...themeNames("page")].join("|")}]
+  am render <file|->  [-o <file>] [--replace <page>] [--session <name>] [--file <name>] [--workspace <dir>]
+                      [--no-open] [--theme ${["auto", ...themeNames("page")].join("|")}]
                       [--template sheet|doc] [--style off|80|strict] [--mode auto|light|dark]
-  am patch  <html> --panel <title> [file|-] [--from file] [--theme \u2026] [--no-open]
+  am patch  <html> --panel <title> [file|-] [--from file] [--workspace <dir>] [--theme \u2026] [--no-open]
                                                   replace one ## panel of an existing page and overwrite that HTML in place
   am video  <file|->  [-o <file>] [--voice auto|elevenlabs|local|cmd|system|off | --audio-map <file.json>]
                       [--mp4] [--webm] [--no-open] [--theme ${["auto", ...themeNames("video")].join("|")}] [--mode light|dark]
@@ -15904,7 +16682,7 @@ Usage:
                         export a rendered page as an A4 PDF and/or as PNG slices for a chat app (needs Chrome)
   am lint   <file|->  [--style off|80|strict]     run only the STE controlled-writing check
   am config [set <key> <value> | get <key> | reset [key]]  show or change settings
-  am serve  [--port 8765] [--lan | --tailscale | --public-url <origin>] [--secret-file <path>]  serve pages over http on 127.0.0.1 (--lan: on the local network; --tailscale: on your tailnet only); am render then prints a link:
+  am serve  [--port 8765] [--workspace <dir>] [--lan | --tailscale | --public-url <origin>] [--secret-file <path>]  serve pages over http on 127.0.0.1 (--lan: on the local network; --tailscale: on your tailnet only); am render then prints a link:
   am mcp                                          start the stdio MCP server for Antigravity and MCP App hosts
   am clean  [--days 30] [--all] [--dry-run]       delete old pages, videos and saved drafts, and the voice-over cache
   am theme check <name|file.json> [--no-open]     check a theme's colors and contrast, and render specimen pages
@@ -15915,8 +16693,8 @@ Usage:
 
 - A file argument of - reads from stdin (good for heredoc: am render - <<'EOF' ... EOF).
 - -o names an output file, for example -o page.html; it does not name a folder.
-- Output goes to ~/.answer-me-with-html/pages/ by default (change it with the AM_HOME environment variable).
-- A page with STE, code or ref warnings does not open. Fix the draft and render again with --replace <page>: the earlier page is deleted once the new one is written.
+- Output goes to <project>/.answer-me-with-html/<YYYY-MM-DD-session>/ inside a repository by default, or ~/.answer-me-with-html/pages/ outside one (change with am config set storage global|workspace, or AM_HOME).
+- A page with STE, code or ref warnings does not open. Fix the draft and render again with --replace <page>: in global mode the earlier page is deleted once the new one is written; in workspace mode it overwrites the slot in place.
 - Set auto-open, the default theme and more with am config; --open / --no-open apply to this run only.
 - am patch reads the source draft from the page's hidden #am-source, changes only the ## section that --panel names, and writes the page back to the same path.`;
 var FORMAT = `Draft format (extended Markdown)
@@ -16090,6 +16868,9 @@ async function main(argv, io = {}) {
       options: {
         out: { type: "string", short: "o" },
         replace: { type: "string" },
+        session: { type: "string" },
+        file: { type: "string" },
+        workspace: { type: "string" },
         "no-open": { type: "boolean" },
         open: { type: "boolean" },
         theme: { type: "string" },
@@ -16172,7 +16953,7 @@ async function withSource(arg, io, fail, fn3) {
   const cwd = io.cwd ?? process.cwd();
   let src;
   try {
-    src = arg === "-" ? await readStream(io.stdin ?? process.stdin) : readFileSync13(resolve10(cwd, arg), "utf8");
+    src = arg === "-" ? await readStream(io.stdin ?? process.stdin) : readFileSync15(resolve12(cwd, arg), "utf8");
   } catch (e) {
     fail(`\u2717 Cannot read the draft: ${e.message}`);
     return 2;
@@ -16181,7 +16962,7 @@ async function withSource(arg, io, fail, fn3) {
     fail("\u2717 The draft is empty");
     return 2;
   }
-  return fn3(src, arg === "-" ? cwd : dirname6(resolve10(cwd, arg)), arg === "-" ? { stdin: true } : { file: resolve10(cwd, arg) });
+  return fn3(src, arg === "-" ? cwd : dirname8(resolve12(cwd, arg)), arg === "-" ? { stdin: true } : { file: resolve12(cwd, arg) });
 }
 async function readStream(stream) {
   const chunks = [];
@@ -16192,29 +16973,82 @@ function oldNodeHint(version = process.version) {
   if (Number(version.slice(1).split(".")[0]) >= 20) return "";
   return `Answer me with HTML needs Node.js 20 or newer (found ${version}). Update Node.js: https://nodejs.org/`;
 }
+function isExplicitPathArg(raw) {
+  const s = String(raw);
+  return s.startsWith("/") || s.startsWith("~") || /^[A-Za-z]:/.test(s) || s.includes("\\") || s.startsWith("./") || s.startsWith("../") || s.split("/").length > 2;
+}
+function resolveCliReplace(rawReplace, ctx, pages, config, workspaceRoot) {
+  if (isExplicitPathArg(rawReplace) || rawReplace.endsWith(".html") && !rawReplace.includes("/")) {
+    return pagePath(rawReplace, ctx, pages, { workspaceRoot });
+  }
+  const found = findPageById(rawReplace, ctx.env, config, { workspaceRoot });
+  if (found) return found.filePath;
+  return pagePath(rawReplace, ctx, pages, { workspaceRoot });
+}
 async function cmdRender(src, opts, ctx, baseDir, from) {
   const { fail, print } = ctx;
+  const cwd = ctx.io.cwd ?? process.cwd();
   const config = loadConfig(ctx);
   const pages = pagesDir(ctx.env, config);
-  const replaced = opts.replace === void 0 ? null : pagePath(opts.replace, ctx, pages);
+  const storageMode = resolveStorageMode(ctx.env, config);
+  let workspaceRoot = null;
+  if (opts.workspace !== void 0) {
+    const rawWs = String(opts.workspace).trim();
+    workspaceRoot = rawWs ? resolveWorkspaceRoot({ projectDir: rawWs, cwd, env: ctx.env }) : null;
+    if (!workspaceRoot) {
+      fail(`! Workspace "${opts.workspace}" is missing, symlinked, or excluded; using global pages folder`);
+    }
+  } else {
+    workspaceRoot = resolveWorkspaceRoot({ draftPath: from?.file, cwd, env: ctx.env });
+  }
+  const replaced = opts.replace === void 0 ? null : resolveCliReplace(opts.replace, ctx, pages, config, workspaceRoot);
   if (replaced === false) {
-    fail(`\u2717 --replace takes a page that am render wrote (a .html file in ${pages} or ${join16(tempHome(), "pages")})`);
+    fail(`\u2717 --replace takes a page that am render wrote (a .html file in ${pages}, ${join18(tempHome(), "pages")}, or a workspace <session>/<stem>)`);
     return 2;
   }
+  const replacedWs = replaced ? workspaceRootFromPagePath(replaced, ctx.env) : null;
+  const effectiveCodeDir = workspaceRoot ?? replacedWs?.workspaceRoot ?? cwd;
   const { theme, mode, style } = config.values;
   await loadMath(src);
   let result;
   try {
-    result = renderDoc(src, { theme: opts.theme, template: opts.template, style: opts.style, mode: opts.mode }, { theme, mode, style }, { themes: ctx.themes, baseDir, codeDir: ctx.io.cwd ?? process.cwd(), update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: config.values.scale, resize: config.values.resize });
+    result = renderDoc(src, { theme: opts.theme, template: opts.template, style: opts.style, mode: opts.mode }, { theme, mode, style }, { themes: ctx.themes, baseDir, codeDir: effectiveCodeDir, update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: config.values.scale, resize: config.values.resize });
   } catch (e) {
     return reportDraftError(e, src, from, ctx);
   }
-  const file = outputPath("pages", nameSource(result.meta), opts, ctx, pages);
-  if (!file) return 2;
-  const written = emit(result, file, ctx, { fallback: opts.out ? void 0 : "pages", pages, modeFrom: replaced });
+  let written = null;
+  let outFile = null;
+  if (opts.out) {
+    outFile = outputPath("pages", nameSource(result.meta), opts, ctx, pages);
+    if (!outFile) return 2;
+    written = emit(result, outFile, ctx, { pages, modeFrom: replaced });
+  } else if (replacedWs) {
+    written = emit(result, replaced, ctx, { inPlace: true, pages: replacedWs.workspacePagesRoot, modeFrom: replaced });
+  } else if (storageMode === "workspace" && workspaceRoot) {
+    const wsOut = workspaceOutputPath(workspaceRoot, {
+      title: nameSource(result.meta),
+      file: opts.file ?? result.meta.file,
+      session: opts.session ?? result.meta.session,
+      env: ctx.env,
+      fail,
+      date: ctx.io.now ? new Date(ctx.io.now()) : void 0
+    });
+    if (wsOut) {
+      written = emit(result, wsOut.filePath, ctx, { pages: wsOut.workspacePagesRoot, modeFrom: replaced });
+    } else {
+      fail("! Workspace pages folder unavailable; falling back to global pages folder");
+      outFile = outputPath("pages", nameSource(result.meta), opts, ctx, pages);
+      if (!outFile) return 2;
+      written = emit(result, outFile, ctx, { fallback: "pages", pages, modeFrom: replaced });
+    }
+  } else {
+    outFile = outputPath("pages", nameSource(result.meta), opts, ctx, pages);
+    if (!outFile) return 2;
+    written = emit(result, outFile, ctx, { fallback: "pages", pages, modeFrom: replaced });
+  }
   if (!written) return 1;
-  if (opts.out && !extname3(file)) print("! -o names a file without an extension; use .html for an HTML page");
-  if (replaced && replaced !== resolve10(written)) removeEarlier(replaced, ctx);
+  if (opts.out && !extname3(outFile)) print("! -o names a file without an extension; use .html for an HTML page");
+  if (!replacedWs && replaced && resolve12(replaced) !== resolve12(written)) removeEarlier(replaced, ctx);
   keepDraft(result, src, from, ctx);
   const held = !opts.open && hasRetryWarnings(result) && shouldOpen(opts, ctx.env, config.values);
   if (held) print(`  Not opened because of the warnings; to render again, add --replace ${written}`);
@@ -16222,8 +17056,8 @@ async function cmdRender(src, opts, ctx, baseDir, from) {
 }
 var updateFor = (config, { env, io }) => pageUpdate(readState(amHome(env)), VERSION, io.scriptPath, env, config.values);
 async function cmdMcp(ctx) {
-  const sibling = ctx.io.scriptPath ? join16(dirname6(ctx.io.scriptPath), "am-mcp.mjs") : null;
-  if (sibling && existsSync9(sibling)) {
+  const sibling = ctx.io.scriptPath ? join18(dirname8(ctx.io.scriptPath), "am-mcp.mjs") : null;
+  if (sibling && existsSync10(sibling)) {
     const mod = await import(pathToFileURL3(sibling).href);
     await mod.runMcpServer({ env: ctx.env, cwd: ctx.io.cwd });
     return 0;
@@ -16237,7 +17071,7 @@ async function cmdMcp(ctx) {
   await runMcpServer({ env: ctx.env, cwd: ctx.io.cwd });
   return 0;
 }
-var draftsDir = (home) => join16(resolve10(home), "drafts");
+var draftsDir = (home) => join18(resolve12(home), "drafts");
 function saveDraft(src, { env, io }) {
   const name2 = `${slug(draftName(src))}-${stamp(new Date(io.now?.() ?? Date.now()))}.md`;
   const home = amHome(env);
@@ -16248,7 +17082,7 @@ function saveDraft(src, { env, io }) {
   for (const folder of folders) {
     try {
       const dir = folder();
-      mkdirSync7(dir, { recursive: true });
+      mkdirSync8(dir, { recursive: true });
       return writeNew(dir, name2, src);
     } catch {
     }
@@ -16257,9 +17091,9 @@ function saveDraft(src, { env, io }) {
 }
 function writeNew(dir, name2, text2) {
   for (let n = 1; ; n++) {
-    const file = join16(dir, n === 1 ? name2 : name2.replace(/\.md$/, `-${n}.md`));
+    const file = join18(dir, n === 1 ? name2 : name2.replace(/\.md$/, `-${n}.md`));
     try {
-      writeFileSync10(file, text2, { flag: "wx" });
+      writeFileSync11(file, text2, { flag: "wx" });
       return file;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
@@ -16273,14 +17107,14 @@ function keepDraft(result, src, from, ctx) {
     if (saved) ctx.print(`  draft: ${saved}`);
   } else if (from?.file && !warned && isKeptDraft(from.file, ctx)) {
     try {
-      rmSync9(from.file, { force: true });
+      rmSync10(from.file, { force: true });
     } catch (e) {
       ctx.fail(`! Kept the draft ${from.file} (${e.code ?? e.message})`);
     }
   }
 }
 function isKeptDraft(path, { env }) {
-  return [draftsDir(amHome(env)), draftsDir(tempHome())].includes(dirname6(path)) && basename7(path).endsWith(".md");
+  return [draftsDir(amHome(env)), draftsDir(tempHome())].includes(dirname8(path)) && basename9(path).endsWith(".md");
 }
 function reportDraftError(e, src, from, ctx) {
   const code = reportError(e, ctx.fail);
@@ -16383,10 +17217,10 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
     return 2;
   }
   const cwd = io.cwd ?? process.cwd();
-  const file = resolve10(cwd, htmlArg);
+  const file = resolve12(cwd, htmlArg);
   let html;
   try {
-    html = readFileSync13(file, "utf8");
+    html = readFileSync15(file, "utf8");
   } catch (e) {
     fail(`\u2717 Cannot read the HTML: ${e.message}`);
     return 2;
@@ -16400,7 +17234,7 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
   const from = opts.from ?? fromArg;
   let replacement;
   try {
-    replacement = !from || from === "-" ? await readStream(io.stdin ?? process.stdin) : readFileSync13(resolve10(cwd, from), "utf8");
+    replacement = !from || from === "-" ? await readStream(io.stdin ?? process.stdin) : readFileSync15(resolve12(cwd, from), "utf8");
   } catch (e) {
     fail(`\u2717 Cannot read the new panel draft: ${e.message}`);
     return 2;
@@ -16420,6 +17254,9 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
   }
   const config = loadConfig(ctx);
   const pages = pagesDir(ctx.env, config);
+  const fileWs = workspaceRootFromPagePath(file, ctx.env);
+  const explicitWs = opts.workspace !== void 0 && String(opts.workspace).trim() ? resolveWorkspaceRoot({ projectDir: opts.workspace, cwd, env: ctx.env }) : null;
+  const patchCodeDir = fileWs?.workspaceRoot ?? explicitWs ?? cwd;
   const { theme, mode, style } = config.values;
   const overrides = {
     template: video ? void 0 : opts.template ?? page.template,
@@ -16440,7 +17277,7 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
       if (opts["audio-map"] === void 0 && !validVoice(voice, fail)) return 2;
       result = await buildVideo(patched, voice, { ...opts, theme: overrides.theme, mode: overrides.mode, style: overrides.style, previousLanguage: page.lang }, config, ctx);
     } else {
-      result = renderDoc(patched, overrides, { theme, mode, style }, { themes: ctx.themes, previousLanguage: page.lang, baseDir: cwd, codeDir: cwd, knownImages: readEmbeddedImages(html), knownCode: readEmbeddedCode(html), update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: page.scale, resize: page.resize });
+      result = renderDoc(patched, overrides, { theme, mode, style }, { themes: ctx.themes, previousLanguage: page.lang, baseDir: cwd, codeDir: patchCodeDir, knownImages: readEmbeddedImages(html), knownCode: readEmbeddedCode(html), update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: page.scale, resize: page.resize });
     }
   } catch (e) {
     if (e instanceof TtsError) {
@@ -16449,7 +17286,7 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
     }
     return reportError(e, fail);
   }
-  if (!emit(result, file, ctx, { note: video ? " (an MP4 or WebM with the same name is not updated; run am video --mp4 or --webm again if you need it)" : "", inPlace: true, pages })) return 1;
+  if (!emit(result, file, ctx, { note: video ? " (an MP4 or WebM with the same name is not updated; run am video --mp4 or --webm again if you need it)" : "", inPlace: true, pages: fileWs ? fileWs.workspacePagesRoot : pages })) return 1;
   return finish(file, opts, config, ctx);
 }
 async function cmdExport(arg, opts, ctx) {
@@ -16468,7 +17305,7 @@ async function cmdExport(arg, opts, ctx) {
     return 2;
   }
   const cwd = io.cwd ?? process.cwd();
-  const file = resolve10(cwd, arg);
+  const file = resolve12(cwd, arg);
   let isPage;
   try {
     isPage = isHtmlPage(file);
@@ -16480,8 +17317,8 @@ async function cmdExport(arg, opts, ctx) {
     fail(`\u2717 ${arg} is not an existing .html file: am export takes a page am render wrote`);
     return 2;
   }
-  const pdf = opts.pdf === void 0 ? void 0 : resolve10(cwd, opts.pdf);
-  const png = opts.png === void 0 ? void 0 : resolve10(cwd, opts.png);
+  const pdf = opts.pdf === void 0 ? void 0 : resolve12(cwd, opts.pdf);
+  const png = opts.png === void 0 ? void 0 : resolve12(cwd, opts.png);
   try {
     await exportPage(file, { pdf, png, env, onFile: (f2) => print(`\u2713 ${f2}`), onWarn: (message) => fail(`! ${message}`) });
     return 0;
@@ -16536,7 +17373,7 @@ function validAudioMap(opts, fail) {
   return true;
 }
 async function buildVideo(src, voice, opts, config, { fail, env, io, themes: themes2 }) {
-  const provider = opts["audio-map"] !== void 0 ? audioMapProvider(resolve10(io.cwd ?? process.cwd(), opts["audio-map"])) : io.ttsProvider !== void 0 ? io.ttsProvider : pickProvider(voice, env);
+  const provider = opts["audio-map"] !== void 0 ? audioMapProvider(resolve12(io.cwd ?? process.cwd(), opts["audio-map"])) : io.ttsProvider !== void 0 ? io.ttsProvider : pickProvider(voice, env);
   const result = await renderVideo(src, {
     provider,
     cacheDir: provider ? narrationCache(amHome(env)) : void 0,
@@ -16555,7 +17392,7 @@ function narrationCache(home) {
     if (!isDenied(e)) throw e;
     return void 0;
   }
-  return join16(home, "cache", "tts");
+  return join18(home, "cache", "tts");
 }
 function voiceSummary(provider, captionsOnly = []) {
   if (!provider) return "none (captions only)";
@@ -16581,9 +17418,11 @@ function emit(result, file, ctx, { note: note2 = "", fallback, inPlace, pages, m
   const { print, env } = ctx;
   const saved = savePage(result.html, file, { fallback, inPlace, pages, modeFrom }, ctx);
   if (!saved) return null;
+  const savedWs = workspaceRootFromPagePath(saved.file, env);
+  if (savedWs) registerWorkspace(savedWs.workspaceRoot, env);
   print(`\u2713 ${saved.file}`);
   if (saved.notice) print(saved.notice);
-  const link = serveLink(amHome(env), saved.file, pages);
+  const link = serveLink(amHome(env), saved.file, pages, { env });
   if (link) print(`  link: ${link}`);
   print(`  ${summaryLine(result)}${note2}`);
   if (result.stats.code?.length) print(`  code embedded from: ${result.stats.code.join(", ")}`);
@@ -16646,10 +17485,21 @@ function cmdServe(opts, { print, fail, env, io }) {
     fail("\u2717 --tailscale cannot be combined with --lan or --public-url");
     return 2;
   }
+  const cwd = io?.cwd ?? process.cwd();
+  let workspaceDirs = [];
+  if (opts.workspace !== void 0) {
+    const raw = String(opts.workspace).trim();
+    const resolved = raw ? resolveWorkspaceRoot({ projectDir: raw, cwd, env }) : null;
+    if (!resolved) {
+      fail(`\u2717 --workspace must be an existing non-excluded project directory: ${opts.workspace || "(empty)"}`);
+      return 2;
+    }
+    workspaceDirs = [resolved];
+  }
   const port = opts.port === void 0 ? DEFAULT_PORT : Number(opts.port);
-  const secretFile = opts["secret-file"] === void 0 ? void 0 : resolve10(io?.cwd ?? process.cwd(), opts["secret-file"]);
+  const secretFile = opts["secret-file"] === void 0 ? void 0 : resolve12(cwd, opts["secret-file"]);
   const pages = pagesDir(env, readConfig(env));
-  return runServe({ home: amHome(env), port, lan: !!opts.lan, tailscale: !!opts.tailscale, publicUrl: opts["public-url"], secretFile, pagesDir: pages, print, fail });
+  return runServe({ home: amHome(env), port, lan: !!opts.lan, tailscale: !!opts.tailscale, publicUrl: opts["public-url"], secretFile, pagesDir: pages, workspaceDirs, env, cwd, print, fail });
 }
 function cmdLint(src, opts, { print, fail }) {
   let doc2;
@@ -16748,13 +17598,13 @@ function cmdTheme(action, target, opts, ctx) {
     return 2;
   }
   const isFile = /\.json$/i.test(target) || /[\\/]/.test(target);
-  const path = isFile ? resolve10(io.cwd ?? process.cwd(), target) : join16(amHome(env), "themes", `${target}.json`);
-  const name2 = isFile ? basename7(path).replace(/\.json$/i, "") : target;
+  const path = isFile ? resolve12(io.cwd ?? process.cwd(), target) : join18(amHome(env), "themes", `${target}.json`);
+  const name2 = isFile ? basename9(path).replace(/\.json$/i, "") : target;
   let theme;
   let errors = [];
   if (!isFile && getTheme(name2)) {
     theme = getTheme(name2);
-  } else if (existsSync9(path)) {
+  } else if (existsSync10(path)) {
     ({ theme, errors } = readThemeFile(path, themeNames("video")));
   } else {
     fail(`\u2717 No theme named "${target}": ${path} does not exist`);

@@ -4,14 +4,15 @@ import { request } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, statSync, existsSync, rmSync, readFileSync, renameSync, readdirSync, linkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { createServer } from 'node:net';
 import { uptime } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { main } from '../src/cli.js';
 import { clean } from '../src/housekeeping.js';
-import { pageToken, pageLink, validFileName, startServer, serveLink, ServeError, SANDBOX, withLiveReload, eventLink, MAX_STATE_BYTES } from '../src/serve.js';
+import { pageToken, pageLink, validFileName, startServer, serveLink, ServeError, SANDBOX, withLiveReload, eventLink, MAX_STATE_BYTES, workspacePageLink, workspaceEventLink, wsTokenScope } from '../src/serve.js';
+import { workspaceKey, registerWorkspace, ensureWorkspacePagesDir } from '../src/workspaces.js';
 import { renderDoc } from '../src/render.js';
 import { unescapeHtml } from '../src/page.js';
 
@@ -817,5 +818,192 @@ test('serve events: shutting the server down ends every open stream', async () =
     await until(() => streams.every((s) => s.ended), 'the streams to end');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('serve workspace: /wp/, /wr/ state with pageVersionForFile, /we/ live reload, and strict security checks', async (t) => {
+  const wsHome = mkdtempSync(join(tmpdir(), 'am-serve-ws-home-'));
+  const repo = mkdtempSync(join(tmpdir(), 'am-serve-ws-repo-'));
+  const wsEnv = { AM_HOME: wsHome };
+  const session = '2026-12-20-auth';
+  const file = '01-login.html';
+  const sessionDir = join(repo, '.answer-me-with-html', session);
+  mkdirSync(sessionDir, { recursive: true });
+  const pageHtml = renderDoc('---\nlang: en\n---\n## A Auth\nInitial workspace page.', {}, {}, {}).html;
+  const pageFile = join(sessionDir, file);
+  writeFileSync(pageFile, pageHtml);
+
+  const server = await startServer({ home: wsHome, port: 0, workspaceDirs: [repo], env: wsEnv });
+  t.after(async () => {
+    await server.close();
+    rmSync(wsHome, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const wsKey = workspaceKey(repo);
+  const link = serveLink(wsHome, pageFile, undefined, { env: wsEnv });
+  assert.equal(link, workspacePageLink({ port: server.port, secret: server.secret }, wsKey, session, file));
+
+  const wpPath = `/wp/${pageToken(server.secret, wsTokenScope(wsKey, session), file)}/${wsKey}/${session}/${file}`;
+  const wePath = workspaceEventLink({ secret: server.secret }, wsKey, session, file);
+  const wrPath = `/wr/${pageToken(server.secret, wsTokenScope(wsKey, session), file)}/${wsKey}/${session}/${file}`;
+
+  const reqOn = (path, { method = 'GET', host, headers = {}, body } = {}) => new Promise((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1',
+      port: server.port,
+      path,
+      method,
+      headers: host === undefined ? headers : { ...headers, Host: host },
+      setHost: host === undefined,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+
+  // 1. GET /wp/ serves HTML containing /we/ and /wr/ links
+  const res = await reqOn(wpPath);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers['content-security-policy'], `frame-ancestors 'none'; ${SANDBOX}`);
+  assert.ok(res.body.includes(wePath), 'HTML injects workspace event stream link');
+  assert.ok(res.body.includes(wrPath), 'HTML injects workspace save link');
+
+  // 2. Tampered token, mismatched wsKey, mismatched session, traversal, non-document Sec-Fetch-Dest -> 404
+  const badCases = [
+    [wpPath.replace(/\/wp\/[^/]+\//, `/wp/${'A'.repeat(22)}/`), {}],
+    [`/wp/${pageToken(server.secret, wsTokenScope('0123456789ab', session), file)}/0123456789ab/${session}/${file}`, {}],
+    [`/wp/${pageToken(server.secret, wsTokenScope(wsKey, 'other-session'), file)}/${wsKey}/other-session/${file}`, {}],
+    [`/wp/${pageToken(server.secret, wsTokenScope(wsKey, session), file)}/${wsKey}/%2e%2e/${file}`, {}],
+    [`/wp/${pageToken(server.secret, wsTokenScope(wsKey, session), file)}/${wsKey}/${session}/%2e%2e%2f${file}`, {}],
+    [wpPath, { 'Sec-Fetch-Dest': 'script' }],
+    [wpPath, { 'Sec-Fetch-Dest': 'empty' }],
+  ];
+  for (const [badPath, headers] of badCases) {
+    assert.equal((await reqOn(badPath, { headers })).status, 404, badPath);
+  }
+  assert.equal((await reqOn(wpPath, { host: 'evil.example' })).status, 404);
+
+  // 3. Symlinked workspace .html file is rejected with 404
+  const symFile = '99-sym.html';
+  const symPath = join(sessionDir, symFile);
+  let symCreated = false;
+  try {
+    symlinkSync(join(outside, 'secret.html'), symPath);
+    symCreated = true;
+  } catch (e) {
+    if (!(isWin && e.code === 'EPERM')) throw e;
+  }
+  if (symCreated) {
+    const symWp = `/wp/${pageToken(server.secret, wsTokenScope(wsKey, session), symFile)}/${wsKey}/${session}/${symFile}`;
+    const symRes = await reqOn(symWp);
+    assert.equal(symRes.status, 404);
+    assert.doesNotMatch(symRes.body, /SECRET/);
+  }
+
+  // 4. PUT /wr/ saves serve state and GET /wp/ restores it; re-render drops stale state
+  const state = { asks: { 'Pick mode?': { picked: ['Fast'], touched: true } }, comments: { A: 'Looks good' } };
+  const putRes = await reqOn(wrPath, {
+    method: 'PUT',
+    headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reply: state }),
+  });
+  assert.equal(putRes.status, 204);
+  const restoredPage = await reqOn(wpPath);
+  const restoredState = JSON.parse(unescapeHtml(restoredPage.body.match(/data-am-state="([^"]*)"/)[1]));
+  assert.deepEqual(restoredState.reply, state);
+
+  await new Promise((r) => setTimeout(r, 20));
+  writeFileSync(pageFile, renderDoc('---\nlang: en\n---\n## B Updated\nSecond version.', {}, {}, {}).html);
+  const afterRerender = await reqOn(wpPath);
+  assert.doesNotMatch(afterRerender.body, /data-am-state=/, 'version change drops old workspace serve state');
+
+  // 5. GET /we/ opens SSE stream and delivers live reload event on file change
+  const stream = await openStream(wePath, { server });
+  try {
+    assert.equal(stream.status, 200);
+    assert.equal(stream.headers['content-type'], 'text/event-stream; charset=utf-8');
+    await new Promise((r) => setTimeout(r, 20));
+    writeFileSync(pageFile, renderDoc('---\nlang: en\n---\n## C Live\nThird version.', {}, {}, {}).html);
+    await until(() => changes(stream) === 1, 'workspace live reload event');
+  } finally {
+    stream.close();
+  }
+});
+
+test('serve workspace: dynamic workspaces.json lookup without workspaceDirs, and workspaceDirs scoping rejects other repos', async () => {
+  const wsHome = mkdtempSync(join(tmpdir(), 'am-serve-dyn-home-'));
+  const repoA = mkdtempSync(join(tmpdir(), 'am-serve-dyn-a-'));
+  const repoB = mkdtempSync(join(tmpdir(), 'am-serve-dyn-b-'));
+  const wsEnv = { AM_HOME: wsHome };
+  const session = '2026-12-20-topic';
+  const file = '01-page.html';
+  const pageA = join(repoA, '.answer-me-with-html', session, file);
+  const pageB = join(repoB, '.answer-me-with-html', session, file);
+  mkdirSync(join(repoA, '.git'), { recursive: true });
+  mkdirSync(join(repoB, '.git'), { recursive: true });
+  mkdirSync(dirname(pageA), { recursive: true });
+  mkdirSync(dirname(pageB), { recursive: true });
+  ensureWorkspacePagesDir(repoA, wsEnv);
+  ensureWorkspacePagesDir(repoB, wsEnv);
+  writeFileSync(pageA, '<h1>Repo A</h1>');
+  writeFileSync(pageB, '<h1>Repo B</h1>');
+
+  try {
+    // Part 1: Unrestricted server reads workspaces.json dynamically
+    const openSrv = await startServer({ home: wsHome, port: 0, env: wsEnv });
+    try {
+      assert.equal(registerWorkspace(repoA, wsEnv), true);
+      const linkA = serveLink(wsHome, pageA, undefined, { env: wsEnv });
+      assert.match(linkA, /\/wp\//);
+      const rA = await fetch(linkA);
+      assert.equal(rA.status, 200);
+      assert.match(await rA.text(), /Repo A/);
+    } finally {
+      await openSrv.close();
+    }
+
+    // Part 2: Scoped server (workspaceDirs: [repoA]) rejects repoB even when repoB is registered
+    assert.equal(registerWorkspace(repoB, wsEnv), true);
+    const scopedSrv = await startServer({ home: wsHome, port: 0, workspaceDirs: [repoA], env: wsEnv });
+    try {
+      const linkA = serveLink(wsHome, pageA, undefined, { env: wsEnv });
+      assert.match(linkA, /\/wp\//);
+      assert.equal((await fetch(linkA)).status, 200);
+
+      assert.equal(serveLink(wsHome, pageB, undefined, { env: wsEnv }), null);
+      const forbiddenB = workspacePageLink({ port: scopedSrv.port, secret: scopedSrv.secret }, workspaceKey(repoB), session, file);
+      assert.equal((await fetch(forbiddenB)).status, 404);
+
+      // CLI render into repoA prints /wp/ link:, while render into repoB omits link:
+      assert.equal(await main(['config', 'set', 'storage', 'workspace'], {
+        stdout: sink().stream, stderr: sink().stream, stdin: Readable.from(['']),
+        env: { AM_NO_OPEN: '1', AM_NO_UPDATE_CHECK: '1', ...wsEnv }, cwd: repoA,
+      }), 0);
+      const outA = sink();
+      assert.equal(await main(['render', '-', '--no-open', '--session', 'cli-ws', '--file', 'one'], {
+        stdout: outA.stream, stderr: sink().stream, stdin: Readable.from(['---\ntitle: One\n---\n## A One\nHi.\n']),
+        env: { AM_NO_OPEN: '1', AM_NO_UPDATE_CHECK: '1', ...wsEnv }, cwd: repoA,
+      }), 0);
+      const linkLineA = outA.text.match(/^ {2}link: (\S+)$/m)?.[1];
+      assert.match(linkLineA ?? '', /\/wp\//);
+      assert.equal((await fetch(linkLineA)).status, 200);
+
+      const outB = sink();
+      assert.equal(await main(['render', '-', '--no-open', '--session', 'cli-ws', '--file', 'two'], {
+        stdout: outB.stream, stderr: sink().stream, stdin: Readable.from(['---\ntitle: Two\n---\n## A Two\nHi.\n']),
+        env: { AM_NO_OPEN: '1', AM_NO_UPDATE_CHECK: '1', ...wsEnv }, cwd: repoB,
+      }), 0);
+      assert.doesNotMatch(outB.text, /^ {2}link:/m);
+    } finally {
+      await scopedSrv.close();
+    }
+  } finally {
+    rmSync(wsHome, { recursive: true, force: true });
+    rmSync(repoA, { recursive: true, force: true });
+    rmSync(repoB, { recursive: true, force: true });
   }
 });

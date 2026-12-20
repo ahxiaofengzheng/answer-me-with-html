@@ -19,12 +19,12 @@ function sink() {
   return { stream, get text() { return text; } };
 }
 
-async function run(args, { stdin = '', env = {}, now } = {}) {
+async function run(args, { stdin = '', env = {}, now, cwd = dir } = {}) {
   const out = sink();
   const err = sink();
   const code = await main(args, {
     stdout: out.stream, stderr: err.stream, stdin: Readable.from([stdin]),
-    env: { AM_NO_OPEN: '1', AM_HOME: dir, ...env }, cwd: dir, now,
+    env: { AM_NO_OPEN: '1', AM_HOME: dir, ...env }, cwd, now,
   });
   return { code, out: out.text, err: err.text };
 }
@@ -1045,4 +1045,145 @@ test('cli render: warns with the draft line about a hex-color field and about a 
   assert.match(r.out, /^ {2}L3 \[html\] `accent: '#1d4ed8'` sets no color and is left out of the page\. A draft picks its colors with `theme:`\.$/m);
   assert.match(r.out, /^ {2}L10 \[html\] `:::note` is not a component, so the page shows it as text\./m);
   assert.doesNotMatch(r.out, /:::lead/);
+});
+
+test('cli render: workspace mode creates .gitignore, dated session folder, sequential pages, --replace in place, --workspace, -o, and global toggle', async () => {
+  const { home, env } = freshHome();
+  const repo = mkdtempSync(join(dir, 'ws-repo-'));
+  const otherRepo = mkdtempSync(join(dir, 'ws-other-'));
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(otherRepo, '.git'), { recursive: true });
+  mkdirSync(join(otherRepo, 'src'), { recursive: true });
+  writeFileSync(join(otherRepo, 'src', 'token.ts'), 'export const TOKEN_TTL = 3600;\n');
+  const now = () => new Date(2026, 11, 20, 10, 0, 0).getTime();
+
+  assert.equal((await run(['config', 'set', 'storage', 'workspace'], { env })).code, 0);
+
+  // 1. First workspace render with --session and --file and Chinese title
+  const r1 = await run(['render', '-', '--session', 'auth-flow', '--file', 'login'], {
+    stdin: '---\ntitle: 登录流程\n---\n## A Auth\nFirst pass.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(r1.code, 0, r1.err);
+  const wsRoot = join(repo, '.answer-me-with-html');
+  const p1 = r1.out.match(/^✓ (.+\.html)$/m)[1];
+  assert.equal(p1, join(wsRoot, '2026-12-20-auth-flow', '01-login.html'));
+  assert.equal(readFileSync(join(wsRoot, '.gitignore'), 'utf8'), '*\n');
+  assert.match(readFileSync(p1, 'utf8'), /First pass/);
+
+  // Custom .gitignore is preserved on subsequent renders
+  writeFileSync(join(wsRoot, '.gitignore'), '*\n!README.md\n');
+
+  // 2. Second render in same session creates 02-tokens.html
+  const r2 = await run(['render', '-', '--session', 'auth-flow', '--file', 'tokens'], {
+    stdin: '---\ntitle: Token Flow\n---\n## A Tokens\nSecond page.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(r2.code, 0, r2.err);
+  const p2 = r2.out.match(/^✓ (.+\.html)$/m)[1];
+  assert.equal(p2, join(wsRoot, '2026-12-20-auth-flow', '02-tokens.html'));
+  assert.equal(readFileSync(join(wsRoot, '.gitignore'), 'utf8'), '*\n!README.md\n');
+
+  // 3. --replace by path overwrites 01-login.html in place without deleting or minting 03-
+  const repPath = await run(['render', '-', '--replace', p1], {
+    stdin: '---\ntitle: 登录流程\n---\n## A Auth\nReplaced by path.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(repPath.code, 0, repPath.err);
+  assert.equal(repPath.out.match(/^✓ (.+\.html)$/m)[1], p1);
+  assert.match(readFileSync(p1, 'utf8'), /Replaced by path/);
+  assert.deepEqual(readdirSync(join(wsRoot, '2026-12-20-auth-flow')).sort(), ['01-login.html', '02-tokens.html']);
+
+  // 4. --replace by scoped <session>/<stem> overwrites 01-login.html in place
+  const repScoped = await run(['render', '-', '--replace', '2026-12-20-auth-flow/01-login'], {
+    stdin: '---\ntitle: 登录流程\n---\n## A Auth\nReplaced by scoped ID.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(repScoped.code, 0, repScoped.err);
+  assert.equal(repScoped.out.match(/^✓ (.+\.html)$/m)[1], p1);
+  assert.match(readFileSync(p1, 'utf8'), /Replaced by scoped ID/);
+  assert.deepEqual(readdirSync(join(wsRoot, '2026-12-20-auth-flow')).sort(), ['01-login.html', '02-tokens.html']);
+
+  // 5. --workspace targets otherRepo and resolves codeDir src= from otherRepo
+  const remote = await run(['render', '-', '--workspace', otherRepo, '--session', 'remote-check', '--file', 'token-view'], {
+    stdin: '---\ntitle: Token View\n---\n## A Code\n```ts src=src/token.ts\n```\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(remote.code, 0, remote.err);
+  const remoteFile = remote.out.match(/^✓ (.+\.html)$/m)[1];
+  assert.equal(remoteFile, join(otherRepo, '.answer-me-with-html', '2026-12-20-remote-check', '01-token-view.html'));
+  assert.match(readFileSync(remoteFile, 'utf8'), /TOKEN_TTL/);
+
+  // 5b. am patch on remoteFile from repo resolves codeDir to otherRepo and writes in place
+  writeFileSync(join(otherRepo, 'src', 'token.ts'), 'export const TOKEN_TTL = 7200;\n');
+  const patchedRemote = await run(['patch', remoteFile, '--panel', 'A'], {
+    stdin: '## A Code\n```ts src=src/token.ts\n```\n',
+    env,
+    cwd: repo,
+  });
+  assert.equal(patchedRemote.code, 0, patchedRemote.err);
+  assert.equal(patchedRemote.out.match(/^✓ (.+\.html)$/m)[1], remoteFile);
+  assert.match(readFileSync(remoteFile, 'utf8'), /7200/);
+
+  // 6. -o custom.html writes exact -o path untouched
+  const customOut = join(repo, 'custom.html');
+  const outRes = await run(['render', '-', '-o', 'custom.html'], {
+    stdin: '---\ntitle: Custom\n---\n## A One\nExact path.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(outRes.code, 0, outRes.err);
+  assert.equal(outRes.out.match(/^✓ (.+\.html)$/m)[1], customOut);
+  assert.match(readFileSync(customOut, 'utf8'), /Exact path/);
+
+  // 7. am config set storage global restores flat AM_HOME/pages/ mode
+  assert.equal((await run(['config', 'set', 'storage', 'global'], { env })).code, 0);
+  const globalRes = await run(['render', '-'], {
+    stdin: '---\ntitle: Global Page\n---\n## A One\nGlobal mode.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(globalRes.code, 0, globalRes.err);
+  const globalFile = globalRes.out.match(/^✓ (.+\.html)$/m)[1];
+  assert.equal(dirname(globalFile), join(home, 'pages'));
+});
+
+test('cli render: non-git directory falls back cleanly to global pages/ even when storage is workspace', async () => {
+  const { home, env } = freshHome();
+  const nonGit = mkdtempSync(join(dir, 'plain-dir-'));
+  assert.equal((await run(['config', 'set', 'storage', 'workspace'], { env })).code, 0);
+
+  const r = await run(['render', '-'], {
+    stdin: '---\ntitle: Non Git\n---\n## A One\nPlain folder.\n',
+    env,
+    cwd: nonGit,
+  });
+  assert.equal(r.code, 0, r.err);
+  const file = r.out.match(/^✓ (.+\.html)$/m)[1];
+  assert.equal(dirname(file), join(home, 'pages'));
+  assert.equal(existsSync(join(nonGit, '.answer-me-with-html')), false);
+});
+
+test('cli serve: --workspace rejects missing, file, or excluded directories with exit code 2', async () => {
+  const { env } = freshHome();
+  const regularFile = join(dir, 'not-a-dir.txt');
+  writeFileSync(regularFile, 'hi');
+  for (const bad of [join(dir, 'does-not-exist'), regularFile, tmpdir(), '']) {
+    const r = await run(['serve', '--workspace', bad], { env });
+    assert.equal(r.code, 2, `expected exit 2 for --workspace ${JSON.stringify(bad)}`);
+    assert.doesNotMatch(r.err, /Unknown option/);
+    assert.match(r.err, /--workspace/);
+  }
 });
