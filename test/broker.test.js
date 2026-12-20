@@ -1,16 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { connect } from 'node:net';
+import { spawn } from 'node:child_process';
+import { createServer as createNetServer, connect } from 'node:net';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   brokerPaths,
   startBroker,
   ensureBroker,
 } from '../src/mcp-broker.js';
+import {
+  normalizeHarnessInfo,
+  createBrokerClient,
+} from '../src/mcp-broker-client.js';
 import { SANDBOX, pageToken } from '../src/serve-core.js';
+
+const BIN_MCP = fileURLToPath(new URL('../bin/am-mcp.js', import.meta.url));
 
 function makeEnv(home) {
   return { ...process.env, AM_HOME: home };
@@ -634,5 +642,450 @@ test('broker: uses resolved home for mcp-state even when env.AM_HOME points else
     await broker.close();
     rmSync(fx.home, { recursive: true, force: true });
     rmSync(otherHome, { recursive: true, force: true });
+  }
+});
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createDeadPid() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('exit', () => resolve(child.pid));
+  });
+}
+
+test('broker-client: normalizeHarnessInfo maps known harnesses and falls back cleanly', () => {
+  assert.deepEqual(normalizeHarnessInfo({ name: 'Antigravity Desktop' }, '/work/demo-app'), {
+    clientName: 'Antigravity Desktop',
+    harness: 'antigravity',
+    label: 'Antigravity · demo-app',
+  });
+  assert.deepEqual(normalizeHarnessInfo({ name: 'CODEX-cli' }, '/work/repo'), {
+    clientName: 'CODEX-cli',
+    harness: 'codex',
+    label: 'Codex · repo',
+  });
+  assert.deepEqual(normalizeHarnessInfo({ name: 'DeepSeek IDE' }, '/work/ds'), {
+    clientName: 'DeepSeek IDE',
+    harness: 'deepseek-harness',
+    label: 'DeepSeek Harness · ds',
+  });
+  assert.deepEqual(normalizeHarnessInfo({ name: 'my-dsh-host' }, '/work/ds2'), {
+    clientName: 'my-dsh-host',
+    harness: 'deepseek-harness',
+    label: 'DeepSeek Harness · ds2',
+  });
+  assert.deepEqual(normalizeHarnessInfo({ name: 'Grok Build v1' }, '/work/gb'), {
+    clientName: 'Grok Build v1',
+    harness: 'grok-build',
+    label: 'Grok Build · gb',
+  });
+  assert.deepEqual(normalizeHarnessInfo({ name: 'claude-code' }, '/work/cc'), {
+    clientName: 'claude-code',
+    harness: 'claude-code',
+    label: 'Claude Code · cc',
+  });
+  assert.deepEqual(normalizeHarnessInfo({ name: 'Acme Editor' }, '/work/acme'), {
+    clientName: 'Acme Editor',
+    harness: 'Acme Editor',
+    label: 'Acme Editor · acme',
+  });
+  assert.deepEqual(normalizeHarnessInfo(undefined, '/'), {
+    clientName: '',
+    harness: 'mcp-client',
+    label: 'MCP Client · workspace',
+  });
+});
+
+test('broker: cold-start concurrency race spawns a single live broker via bin/am-mcp.js --broker', async () => {
+  const fx = makeFixture();
+  const env = { ...fx.env, AM_BROKER_IDLE_MS: '400' };
+  const paths = brokerPaths(fx.home, env);
+
+  try {
+    const results = await Promise.all([
+      ensureBroker({ home: fx.home, env, scriptPath: BIN_MCP }),
+      ensureBroker({ home: fx.home, env, scriptPath: BIN_MCP }),
+      ensureBroker({ home: fx.home, env, scriptPath: BIN_MCP }),
+    ]);
+
+    assert.deepEqual(results[1], results[0]);
+    assert.deepEqual(results[2], results[0]);
+    assert.ok(Number.isInteger(results[0].port) && results[0].port > 0);
+    assert.equal(typeof results[0].secret, 'string');
+    assert.equal(results[0].ipcPath, paths.ipcPath);
+
+    assert.ok(existsSync(paths.infoFile), 'Expected broker.json to exist');
+    const info = JSON.parse(readFileSync(paths.infoFile, 'utf8'));
+    assert.equal(info.port, results[0].port);
+    assert.equal(info.secret, results[0].secret);
+    assert.ok(isPidAlive(info.pid), `Expected live broker PID ${info.pid}`);
+
+    await waitFor(() => !existsSync(paths.infoFile), 3000);
+  } finally {
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker: recovers from stale broker.lock and stale broker.sock via bin/am-mcp.js --broker', async () => {
+  const fx = makeFixture();
+  const env = { ...fx.env, AM_BROKER_IDLE_MS: '400' };
+  const paths = brokerPaths(fx.home, env);
+  const deadPid = await createDeadPid();
+  let probeClient;
+
+  try {
+    mkdirSync(paths.lockDir, { recursive: true });
+    writeFileSync(
+      join(paths.lockDir, 'owner.json'),
+      JSON.stringify({ pid: deadPid, createdAt: Date.now() }),
+      'utf8',
+    );
+    writeFileSync(
+      paths.infoFile,
+      JSON.stringify({
+        pid: deadPid,
+        port: 1,
+        secret: 'stale-secret',
+        ipcPath: paths.ipcPath,
+        startedAt: Date.now() - 10_000,
+      }),
+      'utf8',
+    );
+    if (process.platform !== 'win32') {
+      writeFileSync(paths.ipcPath, 'stale-socket', 'utf8');
+    }
+
+    const live = await ensureBroker({ home: fx.home, env, scriptPath: BIN_MCP });
+    assert.ok(Number.isInteger(live.port) && live.port > 0);
+    assert.notEqual(live.secret, 'stale-secret');
+    assert.equal(live.ipcPath, paths.ipcPath);
+
+    const info = JSON.parse(readFileSync(paths.infoFile, 'utf8'));
+    assert.notEqual(info.pid, deadPid);
+    assert.ok(isPidAlive(info.pid), 'Expected recovered broker PID to be alive');
+
+    probeClient = await connectIpcClient(live.ipcPath);
+    probeClient.send({ type: 'hello' });
+    const helloOk = await probeClient.nextMessage();
+    assert.deepEqual(helloOk, {
+      type: 'hello_ok',
+      port: live.port,
+      secret: live.secret,
+      ipcPath: live.ipcPath,
+    });
+    await probeClient.close();
+    probeClient = null;
+
+    await waitFor(() => !existsSync(paths.infoFile), 3000);
+  } finally {
+    await probeClient?.close();
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker-client: multi-session isolation, dedup, done handling, timeout queue, and reconnect via bin/am-mcp.js', async () => {
+  const fx = makeFixture();
+  const env = { ...fx.env, AM_BROKER_IDLE_MS: '400' };
+  const paths = brokerPaths(fx.home, env);
+  const clientA = createBrokerClient({
+    home: fx.home,
+    env,
+    cwd: join(fx.home, 'proj-a'),
+    scriptPath: BIN_MCP,
+    clientInfo: { name: 'Codex CLI' },
+    pagesDir: fx.pagesDir,
+  });
+  const clientB = createBrokerClient({
+    home: fx.home,
+    env,
+    cwd: join(fx.home, 'proj-b'),
+    scriptPath: BIN_MCP,
+    clientInfo: { name: 'dsh-agent' },
+    pagesDir: fx.pagesDir,
+  });
+
+  try {
+    assert.match(clientA.sessionId, /^[0-9a-f]{32}$/);
+    assert.match(clientB.sessionId, /^[0-9a-f]{32}$/);
+    assert.notEqual(clientA.sessionId, clientB.sessionId);
+    assert.equal(clientA.label, 'Codex · proj-a');
+    assert.equal(clientB.label, 'DeepSeek Harness · proj-b');
+
+    const [connA1, connA2] = await Promise.all([clientA.connect(), clientA.connect()]);
+    assert.deepEqual(connA2, connA1);
+    assert.equal(connA1.sessionId, clientA.sessionId);
+    assert.equal(connA1.label, clientA.label);
+    assert.equal(connA1.baseUrl, `http://127.0.0.1:${connA1.port}`);
+
+    const connB = await clientB.connect();
+    assert.equal(connB.port, connA1.port);
+    assert.equal(connB.secret, connA1.secret);
+
+    const reg = await clientA.registerPage({
+      pageId: fx.pageId,
+      filePath: fx.filePath,
+      pagesDir: fx.pagesDir,
+    });
+    const expectedToken = pageToken(connA1.secret, 'pages', fx.fileName);
+    assert.deepEqual(reg, {
+      url: `http://127.0.0.1:${connA1.port}/p/${expectedToken}/${fx.fileName}`,
+      token: expectedToken,
+      sessionId: clientA.sessionId,
+      label: clientA.label,
+    });
+
+    const postFeedback = (payload) => httpRequest({
+      port: connA1.port,
+      path: `/m/${reg.token}/${fx.fileName}`,
+      method: 'POST',
+      headers: {
+        Origin: 'null',
+        'Sec-Fetch-Dest': 'empty',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    // Live waiter wakes in <150ms while clientB stays isolated.
+    const startedAt = Date.now();
+    const waitPromise = clientA.waitForReply({ pageId: fx.pageId, timeoutMs: 2000 });
+    const post1 = await postFeedback({
+      targetSessionId: clientA.sessionId,
+      messageId: 'dup-1',
+      kind: 'panel',
+      panelId: 'intro',
+      markdown: '# Re: Demo\nHello',
+    });
+    assert.equal(post1.status, 200);
+    assert.equal(JSON.parse(post1.body).status, 'woke_waiter');
+
+    const reply1 = await waitPromise;
+    assert.ok(Date.now() - startedAt < 150, `Expected waiter to wake in <150ms, took ${Date.now() - startedAt}ms`);
+    assert.equal(reply1.status, 'received');
+    assert.equal(reply1.items.length, 1);
+    assert.equal(reply1.items[0].messageId, 'dup-1');
+    assert.equal(reply1.items[0].pageId, fx.pageId);
+    assert.equal(reply1.items[0].fileName, fx.fileName);
+    assert.equal(reply1.items[0].kind, 'panel');
+    assert.equal(reply1.items[0].panelId, 'intro');
+    assert.equal(reply1.items[0].markdown, '# Re: Demo\nHello');
+    assert.equal(typeof reply1.items[0].receivedAt, 'number');
+    assert.deepEqual(clientB.drainFeedback(), []);
+
+    // Duplicate messageId acks duplicate and does not queue or wake again.
+    const postDup = await postFeedback({
+      targetSessionId: clientA.sessionId,
+      messageId: 'dup-1',
+      kind: 'panel',
+      panelId: 'intro',
+      markdown: '# Re: Demo\nHello again',
+    });
+    assert.equal(postDup.status, 200);
+    assert.equal(JSON.parse(postDup.body).status, 'duplicate');
+    assert.deepEqual(clientA.drainFeedback(), []);
+    assert.deepEqual(clientB.drainFeedback(), []);
+
+    // 'done' wakes an active waiter with status 'done'.
+    const doneWait = clientA.waitForReply({ pageId: fx.pageId, timeoutMs: 2000 });
+    const postDone = await postFeedback({
+      targetSessionId: clientA.sessionId,
+      messageId: 'done-1',
+      kind: 'done',
+    });
+    assert.equal(postDone.status, 200);
+    assert.equal(JSON.parse(postDone.body).status, 'woke_waiter');
+    const doneResult = await doneWait;
+    assert.equal(doneResult.status, 'done');
+    assert.equal(doneResult.items.length, 1);
+    assert.equal(doneResult.items[0].messageId, 'done-1');
+
+    // 'done' while idle is ignored and does not pollute feedbackQueue.
+    const postDoneIdle = await postFeedback({
+      targetSessionId: clientA.sessionId,
+      messageId: 'done-idle',
+      kind: 'done',
+    });
+    assert.equal(postDoneIdle.status, 200);
+    assert.equal(JSON.parse(postDoneIdle.body).status, 'ignored');
+    assert.deepEqual(clientA.drainFeedback(), []);
+
+    // Timeout returns { status: 'timeout', items: [] }, and duplicate done does not wake it.
+    const timeoutWait = clientA.waitForReply({ pageId: fx.pageId, timeoutMs: 80 });
+    const postDoneDup = await postFeedback({
+      targetSessionId: clientA.sessionId,
+      messageId: 'done-1',
+      kind: 'done',
+    });
+    assert.equal(postDoneDup.status, 200);
+    assert.equal(JSON.parse(postDoneDup.body).status, 'duplicate');
+    assert.deepEqual(await timeoutWait, { status: 'timeout', items: [] });
+
+    // Subsequent POST /m/ queues cleanly and is retrieved via drainFeedback (with peek support).
+    const postQueued = await postFeedback({
+      targetSessionId: clientA.sessionId,
+      messageId: 'queued-1',
+      kind: 'batch',
+      markdown: 'Queued body',
+    });
+    assert.equal(postQueued.status, 200);
+    assert.equal(JSON.parse(postQueued.body).status, 'queued');
+    assert.equal(clientA.drainFeedback({ pageId: fx.pageId, peek: true }).length, 1);
+    assert.deepEqual(clientA.drainFeedback({ pageId: 'other-page' }), []);
+    const drained = clientA.drainFeedback({ pageId: fx.pageId });
+    assert.equal(drained.length, 1);
+    assert.equal(drained[0].messageId, 'queued-1');
+    assert.deepEqual(clientA.drainFeedback({ pageId: fx.pageId }), []);
+
+    // Pre-queued item drains immediately in waitForReply without adding a waiter.
+    const postQueued2 = await postFeedback({
+      targetSessionId: clientA.sessionId,
+      messageId: 'queued-2',
+      kind: 'batch',
+      markdown: 'Immediate body',
+    });
+    assert.equal(postQueued2.status, 200);
+    assert.equal(JSON.parse(postQueued2.body).status, 'queued');
+    const immediate = await clientA.waitForReply({ pageId: fx.pageId, timeoutMs: 2000 });
+    assert.equal(immediate.status, 'received');
+    assert.equal(immediate.items.length, 1);
+    assert.equal(immediate.items[0].messageId, 'queued-2');
+
+    // close() followed by connect() reconnects cleanly.
+    await clientA.close();
+    const reconnected = await clientA.connect();
+    assert.equal(reconnected.sessionId, clientA.sessionId);
+    assert.equal(reconnected.port, connA1.port);
+
+    await clientA.close();
+    await clientB.close();
+    await waitFor(() => !existsSync(paths.infoFile), 3000);
+  } finally {
+    await clientA.close();
+    await clientB.close();
+    await waitFor(() => !existsSync(paths.infoFile), 3000).catch(() => {});
+    rmSync(fx.home, { recursive: true, force: true });
+  }
+});
+
+test('broker-client: heartbeat, AbortSignal cleanup, and 500-entry FIFO messageId deduplication', async () => {
+  const fx = makeFixture();
+  const paths = brokerPaths(fx.home, fx.env);
+  mkdirSync(paths.runtimeDir, { recursive: true });
+  let serverSocket;
+  const acks = [];
+  const ackWaiters = [];
+
+  const nextAck = () => (acks.length
+    ? Promise.resolve(acks.shift())
+    : new Promise((resolve) => ackWaiters.push(resolve)));
+
+  const fakeBroker = createNetServer((socket) => {
+    serverSocket = socket;
+    socket.setEncoding('utf8');
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.type === 'hello') {
+          socket.write(`${JSON.stringify({ type: 'hello_ok', port: 43210, secret: 'sec', ipcPath: paths.ipcPath })}\n`);
+        } else if (msg.type === 'register') {
+          socket.write(`${JSON.stringify({ type: 'registered', sessionId: msg.sessionId, port: 43210, baseUrl: 'http://127.0.0.1:43210' })}\n`);
+        } else if (msg.type === 'ack') {
+          if (ackWaiters.length) ackWaiters.shift()(msg);
+          else acks.push(msg);
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => fakeBroker.listen(paths.ipcPath, resolve));
+  const client = createBrokerClient({
+    home: fx.home,
+    env: fx.env,
+    cwd: fx.home,
+    scriptPath: BIN_MCP,
+    clientInfo: { name: 'codex' },
+    pagesDir: fx.pagesDir,
+  });
+
+  try {
+    await client.connect();
+
+    // Heartbeat fires while waiting and stops after AbortSignal aborts.
+    let heartbeats = 0;
+    const ac = new AbortController();
+    const waitAbort = client.waitForReply({
+      pageId: fx.pageId,
+      timeoutMs: 5000,
+      heartbeatMs: 20,
+      signal: ac.signal,
+      onHeartbeat: () => { heartbeats += 1; },
+    });
+    await waitFor(() => heartbeats >= 2, 500);
+    ac.abort();
+    assert.deepEqual(await waitAbort, { status: 'timeout', items: [] });
+    const countAfterAbort = heartbeats;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(heartbeats, countAfterAbort, 'Heartbeat must stop after abort');
+
+    // Pre-aborted signal returns immediately without firing heartbeat.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let preBeats = 0;
+    assert.deepEqual(
+      await client.waitForReply({
+        pageId: fx.pageId,
+        heartbeatMs: 10,
+        signal: preAborted.signal,
+        onHeartbeat: () => { preBeats += 1; },
+      }),
+      { status: 'timeout', items: [] },
+    );
+    assert.equal(preBeats, 0);
+
+    // FIFO bounded seenMessageIds (max 500): sending 501 messages evicts msg-0 while retaining msg-500.
+    const sendDeliver = async (id, messageId) => {
+      serverSocket.write(`${JSON.stringify({
+        type: 'deliver',
+        id,
+        pageId: fx.pageId,
+        fileName: fx.fileName,
+        messageId,
+        kind: 'panel',
+        panelId: 'p1',
+        markdown: messageId,
+      })}\n`);
+      return nextAck();
+    };
+
+    for (let i = 0; i <= 500; i += 1) {
+      const ack = await sendDeliver(`d-${i}`, `msg-${i}`);
+      assert.equal(ack.status, 'queued');
+    }
+
+    const evicted = await sendDeliver('d-evicted', 'msg-0');
+    assert.equal(evicted.status, 'queued');
+    const retained = await sendDeliver('d-retained', 'msg-500');
+    assert.equal(retained.status, 'duplicate');
+  } finally {
+    await client.close();
+    serverSocket?.destroy();
+    await new Promise((resolve) => fakeBroker.close(resolve));
+    if (process.platform !== 'win32') rmSync(paths.ipcPath, { force: true });
+    rmSync(fx.home, { recursive: true, force: true });
   }
 });
