@@ -21,6 +21,7 @@ import {
   workspaceForKey,
   workspaceRootFromPagePath,
   isExcludedWorkspaceRoot,
+  samePath,
 } from './workspaces.js';
 import {
   HOST,
@@ -83,7 +84,6 @@ const PREFIX = Object.freeze({ p: 'pages', v: 'videos' });
 const EVENTS = 'e';
 // The reply state of a page in pages/: /r/<token>/<file>, PUT to save, OPTIONS for the preflight.
 const SAVE = 'r';
-const samePath = (a, b) => (process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b));
 
 // Which private range an address is in, most likely a person's own LAN first. Docker's bridge (172.17.0.1) sits in
 // 172.16/12, so it ranks behind a 192.168/16 or 10/8 address.

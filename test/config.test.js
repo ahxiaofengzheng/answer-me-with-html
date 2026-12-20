@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { configPath, readConfig, setConfig, resetConfig, CONFIG_KEYS, ConfigError, pagesDir, resolveStorageMode } from '../src/config.js';
+import { amHome, configPath, readConfig, setConfig, resetConfig, CONFIG_KEYS, ConfigError, pagesDir, resolveStorageMode } from '../src/config.js';
+import { defaultHome } from '../src/home.js';
 import { renderDoc } from '../src/render.js';
 
 let home;
@@ -158,4 +159,11 @@ test('resolveStorageMode: respects pages_dir > explicit storage > AM_HOME > work
   // Neither AM_HOME nor pages_dir nor explicit storage -> default workspace
   assert.equal(resolveStorageMode({}, { values: { storage: 'workspace', pages_dir: '' }, stored: {} }), 'workspace');
   assert.equal(resolveStorageMode({ AM_HOME: '   ' }, { values: { storage: 'workspace', pages_dir: '' }, stored: {} }), 'workspace');
+
+  // Invalid stored storage falls back to AM_HOME -> global (or workspace without AM_HOME)
+  writeFileSync(configPath(env), JSON.stringify({ storage: 'invalid' }));
+  assert.equal(resolveStorageMode(env, readConfig(env)), 'global');
+  assert.equal(resolveStorageMode({}, { values: { storage: 'workspace', pages_dir: '' }, stored: { storage: 'invalid' } }), 'workspace');
+  assert.equal(amHome({ AM_HOME: '   ' }), defaultHome());
+  assert.equal(amHome({ AM_HOME: `  ${home}  ` }), home);
 });

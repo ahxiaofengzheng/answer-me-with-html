@@ -521,8 +521,7 @@ test('clean: drafts older than the limit go the same way as pages; --all removes
 });
 
 test('usage / clean: workspace .answer-me-with-html session files aged > 30 days are uncounted and untouched', () => {
-  const repo = join(home, '..', 'hk-workspace-repo');
-  mkdirSync(repo, { recursive: true });
+  const repo = mkdtempSync(join(tmpdir(), 'am-hk-ws-'));
   try {
     const wsPage = join(repo, '.answer-me-with-html', '2026-01-01-topic', '01-keep.html');
     mkdirSync(dirname(wsPage), { recursive: true });

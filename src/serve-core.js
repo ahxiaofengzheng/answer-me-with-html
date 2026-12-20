@@ -10,7 +10,7 @@ import { resolveLanguage } from './language.js';
 import { readPage } from './page.js';
 import { esc } from './svg/text.js';
 import { LIVE_SCRIPT_BODY } from './csp.js';
-import { isExcludedWorkspaceRoot } from './workspaces.js';
+import { isExcludedWorkspaceRoot, normalizeForCompare } from './workspaces.js';
 
 export const HOST = '127.0.0.1';
 const TOKEN_LENGTH = 22;
@@ -272,7 +272,6 @@ export function withLiveReload(html, eventPath, serve, broker) {
 // a pages/ folder that was removed and made again is watched again (on Linux the old watcher can go quiet there without an error).
 export function liveStreams(home, pages = resolve(home, 'pages')) {
   const channels = new Map();
-  const normKey = (dir) => (process.platform === 'win32' ? resolve(dir).toLowerCase() : resolve(dir));
 
   const createChannel = (channelKey, watchDir, versionFn, pruneOnIdle) => {
     const streams = new Map(); // file -> Set of responses
@@ -400,7 +399,7 @@ export function liveStreams(home, pages = resolve(home, 'pages')) {
     },
     openInDir(dir, file, res, headers) {
       const resolvedDir = resolve(dir);
-      const key = `dir:${normKey(resolvedDir)}`;
+      const key = `dir:${normalizeForCompare(resolvedDir)}`;
       let ch = channels.get(key);
       if (!ch) {
         ch = createChannel(key, resolvedDir, (f) => dirFileVersion(resolvedDir, f), true);

@@ -1112,6 +1112,41 @@ test('cli render: workspace mode creates .gitignore, dated session folder, seque
   assert.match(readFileSync(p1, 'utf8'), /Replaced by scoped ID/);
   assert.deepEqual(readdirSync(join(wsRoot, '2026-12-20-auth-flow')).sort(), ['01-login.html', '02-tokens.html']);
 
+  // 4b. --replace by backslash-separated scoped ID overwrites 01-login.html in place
+  const repBackslash = await run(['render', '-', '--replace', '2026-12-20-auth-flow\\01-login'], {
+    stdin: '---\ntitle: 登录流程\n---\n## A Auth\nReplaced by backslash ID.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(repBackslash.code, 0, repBackslash.err);
+  assert.equal(repBackslash.out.match(/^✓ (.+\.html)$/m)[1], p1);
+  assert.match(readFileSync(p1, 'utf8'), /Replaced by backslash ID/);
+
+  // 4c. --replace rejects non-existent workspace .html path with exit 2 and writes no .answer-me-with-html/.gitignore
+  const freshNonWsRepo = mkdtempSync(join(dir, 'ws-missing-replace-'));
+  mkdirSync(join(freshNonWsRepo, '.git'), { recursive: true });
+  const missingWsTarget = join(freshNonWsRepo, '.answer-me-with-html', '2026-12-20-ghost', '01-missing.html');
+  const repMissing = await run(['render', '-', '--replace', missingWsTarget], {
+    stdin: '---\ntitle: Should Fail\n---\n## A One\nNope.\n',
+    env,
+    cwd: freshNonWsRepo,
+    now,
+  });
+  assert.equal(repMissing.code, 2);
+  assert.match(repMissing.err, /--replace takes a page/);
+  assert.equal(existsSync(join(freshNonWsRepo, '.answer-me-with-html')), false);
+
+  // 4d. Whitespace --session / --file do not override frontmatter session: / file:
+  const wsFromFm = await run(['render', '-', '--session', '   ', '--file', '   '], {
+    stdin: '---\ntitle: Ignored Title\nsession: fm-topic\nfile: fm-slug\n---\n## A One\nFrom frontmatter.\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(wsFromFm.code, 0, wsFromFm.err);
+  assert.equal(wsFromFm.out.match(/^✓ (.+\.html)$/m)[1], join(wsRoot, '2026-12-20-fm-topic', '01-fm-slug.html'));
+
   // 5. --workspace targets otherRepo and resolves codeDir src= from otherRepo
   const remote = await run(['render', '-', '--workspace', otherRepo, '--session', 'remote-check', '--file', 'token-view'], {
     stdin: '---\ntitle: Token View\n---\n## A Code\n```ts src=src/token.ts\n```\n',
@@ -1124,6 +1159,19 @@ test('cli render: workspace mode creates .gitignore, dated session folder, seque
   assert.equal(remoteFile, join(otherRepo, '.answer-me-with-html', '2026-12-20-remote-check', '01-token-view.html'));
   assert.match(readFileSync(remoteFile, 'utf8'), /TOKEN_TTL/);
 
+  // 5a. --replace targeting remoteFile from cwd=repo (without --workspace) resolves codeDir to otherRepo, not auto-detected repo
+  writeFileSync(join(otherRepo, 'src', 'token.ts'), 'export const TOKEN_TTL = 5400;\n');
+  const repRemoteFromRepo = await run(['render', '-', '--replace', remoteFile], {
+    stdin: '---\ntitle: Token View\n---\n## A Code\n```ts src=src/token.ts\n```\n',
+    env,
+    cwd: repo,
+    now,
+  });
+  assert.equal(repRemoteFromRepo.code, 0, repRemoteFromRepo.err);
+  assert.equal(repRemoteFromRepo.out.match(/^✓ (.+\.html)$/m)[1], remoteFile);
+  assert.match(readFileSync(remoteFile, 'utf8'), /5400/);
+  assert.doesNotMatch(repRemoteFromRepo.out, /refs \d+ warning/);
+
   // 5b. am patch on remoteFile from repo resolves codeDir to otherRepo and writes in place
   writeFileSync(join(otherRepo, 'src', 'token.ts'), 'export const TOKEN_TTL = 7200;\n');
   const patchedRemote = await run(['patch', remoteFile, '--panel', 'A'], {
@@ -1134,6 +1182,15 @@ test('cli render: workspace mode creates .gitignore, dated session folder, seque
   assert.equal(patchedRemote.code, 0, patchedRemote.err);
   assert.equal(patchedRemote.out.match(/^✓ (.+\.html)$/m)[1], remoteFile);
   assert.match(readFileSync(remoteFile, 'utf8'), /7200/);
+
+  // 5c. am patch with invalid --workspace emits non-fatal ! warning
+  const badPatchWs = await run(['patch', remoteFile, '--panel', 'A', '--workspace', join(dir, 'no-such-ws')], {
+    stdin: '## A Code\n```ts src=src/token.ts\n```\n',
+    env,
+    cwd: repo,
+  });
+  assert.equal(badPatchWs.code, 0, badPatchWs.err);
+  assert.match(badPatchWs.err, /^! Workspace .+ is missing, symlinked, or excluded/m);
 
   // 6. -o custom.html writes exact -o path untouched
   const customOut = join(repo, 'custom.html');

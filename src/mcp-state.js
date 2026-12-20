@@ -9,15 +9,18 @@ import { readPageTitle } from './page.js';
 import { computePending } from './runtime/reply-pending.js';
 import { inside, writeAtomic, pagePath } from './page-io.js';
 import { MAX_STATE_BYTES } from './serve-core.js';
-import { isExcludedWorkspaceRoot, readWorkspaceIndex, workspaceRootFromPagePath } from './workspaces.js';
+import {
+  isExcludedWorkspaceRoot,
+  readWorkspaceIndex,
+  workspaceRootFromPagePath,
+  normalizeForCompare,
+  samePath,
+} from './workspaces.js';
 
-export { MAX_STATE_BYTES };
+export { MAX_STATE_BYTES, normalizeForCompare, samePath };
 
 const WS_DIR_NAME = '.answer-me-with-html';
 const SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-export const normalizeForCompare = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
-export const samePath = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
 
 function isRealDir(p) {
   const info = lstatSync(p, { throwIfNoEntry: false });
@@ -124,10 +127,12 @@ export function findPageById(rawId, env = process.env, config = null, { workspac
       const actualId = normalizePageId(`${ws.session}/${basename(ws.fileName, '.html')}`);
       return actualId === id ? { pageId: id, filePath: resolved, workspaceRoot: ws.workspaceRoot } : null;
     }
+    const name = basename(resolved);
+    if (!name.endsWith('.html') || name === '.html') return null;
     const parent = dirname(resolved);
     if (!globalPageFolders(env, config).some((f) => samePath(f, parent))) return null;
     if (!isRealDir(parent) || !isRealFile(resolved)) return null;
-    return normalizePageId(basename(resolved)) === id
+    return normalizePageId(name) === id
       ? { pageId: id, filePath: resolved, workspaceRoot: null }
       : null;
   }

@@ -21,8 +21,10 @@ import { isDenied, renameOver } from './sys.js';
 const WS_DIR_NAME = '.answer-me-with-html';
 const MAX_WORKSPACES = 50;
 
-const normalizeForCompare = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
-const samePath = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
+/** Normalize a filesystem path for cross-platform equality comparisons (lowercased on win32). */
+export const normalizeForCompare = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+/** Return true when two filesystem paths resolve to the same location. */
+export const samePath = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
 
 function isDir(p) {
   const info = lstatSync(p, { throwIfNoEntry: false });
@@ -159,8 +161,9 @@ function orderMcpRoots(mcpRoots, cwd) {
 
 /** Resolve the active workspace root from explicit projectDir or auto-detected draftPath, mcpRoots, and cwd. */
 export function resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd = process.cwd(), env = process.env } = {}) {
+  const baseCwd = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : process.cwd();
   if (projectDir !== undefined && projectDir !== null && String(projectDir).trim() !== '') {
-    const target = resolve(cwd, String(projectDir).trim());
+    const target = resolve(baseCwd, String(projectDir).trim());
     if (isExcludedWorkspaceRoot(target, env) || !isDir(target)) return null;
     const gitRoot = findGitRootRaw(target, env);
     const chosen = gitRoot ?? target;
@@ -168,38 +171,38 @@ export function resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd = pr
   }
 
   if (draftPath !== undefined && draftPath !== null && String(draftPath).trim() !== '') {
-    const fromDraft = findGitRoot(dirname(resolve(cwd, String(draftPath).trim())), env);
+    const fromDraft = findGitRoot(dirname(resolve(baseCwd, String(draftPath).trim())), env);
     if (fromDraft) return fromDraft;
   }
 
   if (Array.isArray(mcpRoots)) {
-    for (const candidate of orderMcpRoots(mcpRoots, cwd)) {
+    for (const candidate of orderMcpRoots(mcpRoots, baseCwd)) {
       const fromRoot = findGitRoot(candidate, env);
       if (fromRoot) return fromRoot;
     }
   }
 
-  if (cwd !== undefined && cwd !== null && String(cwd).trim() !== '') {
-    return findGitRoot(resolve(String(cwd).trim()), env);
+  if (typeof cwd === 'string' && cwd.trim() !== '') {
+    return findGitRoot(resolve(cwd.trim()), env);
   }
   return null;
 }
 
 /** Create <workspaceRoot>/.answer-me-with-html and initialize .gitignore ('*\n') without overwriting an existing one. */
 export function ensureWorkspacePagesDir(workspaceRoot, env = process.env) {
-  if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+  if (!workspaceRoot || typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) {
     return { ok: false, workspacePagesRoot: '', error: 'Missing workspace root' };
   }
-  const root = resolve(workspaceRoot);
+  const root = resolve(workspaceRoot.trim());
   const workspacePagesRoot = join(root, WS_DIR_NAME);
-  if (isExcludedWorkspaceRoot(root, env) || !isDir(root)) {
-    return { ok: false, workspacePagesRoot, error: `Invalid workspace root: ${root}` };
-  }
-  const existing = lstatSync(workspacePagesRoot, { throwIfNoEntry: false });
-  if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
-    return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
-  }
   try {
+    if (isExcludedWorkspaceRoot(root, env) || !isDir(root)) {
+      return { ok: false, workspacePagesRoot, error: `Invalid workspace root: ${root}` };
+    }
+    const existing = lstatSync(workspacePagesRoot, { throwIfNoEntry: false });
+    if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+      return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
+    }
     mkdirSync(workspacePagesRoot, { recursive: true });
     const created = lstatSync(workspacePagesRoot, { throwIfNoEntry: false });
     if (!created || created.isSymbolicLink() || !created.isDirectory()) {
@@ -243,7 +246,11 @@ export function readWorkspaceIndex(env = process.env) {
   for (const entry of entries) {
     if (!entry || typeof entry.root !== 'string' || !entry.root.trim()) continue;
     const root = resolve(entry.root);
-    if (isExcludedWithSet(root, excludedSet) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
+    try {
+      if (isExcludedWithSet(root, excludedSet) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
+    } catch {
+      continue;
+    }
     const lastUsedAt = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : 0;
     const id = normalizeForCompare(root);
     const prev = byPath.get(id);

@@ -134,7 +134,7 @@ export function frontmatterLine(source, key) {
 
 // The front matter keys the parser reads itself; any other key is shown in the meta row, unless its value is a hex color. A value with no
 // letter is an issue or PR number ("#318") more often than a color, so it stays.
-const KNOWN_KEYS = new Set([...Object.keys(DEFAULT_META), 'subtitle', 'lang', 'file']);
+const KNOWN_KEYS = new Set([...Object.keys(DEFAULT_META), 'subtitle', 'lang', 'file', 'session']);
 const HEX_COLOR = /^#(?=[0-9]*[a-f])(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 
 function parseFrontmatter(lines, base, allowed, notes) {

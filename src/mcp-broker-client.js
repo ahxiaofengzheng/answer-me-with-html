@@ -326,8 +326,8 @@ export function createBrokerClient({
         sessionId,
         pageId,
         filePath,
-        pagesDir: pageDirOverride ? resolve(pageDirOverride) : resolvedPagesDir,
-        ...(workspaceRoot ? { workspaceRoot: resolve(workspaceRoot) } : {}),
+        pagesDir: typeof pageDirOverride === 'string' && pageDirOverride.trim() ? resolve(pageDirOverride.trim()) : resolvedPagesDir,
+        ...(typeof workspaceRoot === 'string' && workspaceRoot.trim() ? { workspaceRoot: resolve(workspaceRoot.trim()) } : {}),
       });
       if (!ok) {
         clearTimeout(timer);

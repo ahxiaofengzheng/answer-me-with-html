@@ -21,6 +21,7 @@ import { pageVersionForFile } from './serve-core.js';
 import { resolveWorkspaceRoot, registerWorkspace, workspaceRootFromPagePath } from './workspaces.js';
 import {
   loadConfig,
+  nonEmptyOption,
   draftTitle,
   nameSource,
   outputPath,
@@ -193,7 +194,13 @@ function isExplicitPathArg(raw) {
 function resolveReplaceTarget(rawReplace, env, config, cwd, workspaceRoot) {
   const opts = { workspaceRoot };
   if (isExplicitPathArg(rawReplace)) {
-    return resolveExplicitPage({ page: rawReplace }, env, config, cwd, opts);
+    const byPage = resolveExplicitPage({ page: rawReplace }, env, config, cwd, opts);
+    if (!byPage?.error) return byPage;
+    if (normalizePageId(rawReplace)) {
+      const byId = resolveExplicitPage({ page_id: rawReplace }, env, config, cwd, opts);
+      if (!byId?.error || !rawReplace.endsWith('.html')) return byId;
+    }
+    return byPage;
   }
   const byId = resolveExplicitPage({ page_id: rawReplace }, env, config, cwd, opts);
   if (byId && !byId.error) return byId;
@@ -249,12 +256,14 @@ export function createMcpServer({
   let lastBrokerUrl = null;
   let cachedMcpRoots = null;
   let mcpRootsInFlight = null;
+  let rootsEpoch = 0;
   const brokerUrlByPage = new Map();
   const openedRenderIds = new Set();
   const suppressedAutoOpenRenderIds = new Set();
   const boundSessionByWorkspace = new Map();
 
   server.server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
+    rootsEpoch += 1;
     cachedMcpRoots = null;
     mcpRootsInFlight = null;
   });
@@ -263,7 +272,8 @@ export function createMcpServer({
     if (!server.server.getClientCapabilities()?.roots) return [];
     if (cachedMcpRoots !== null) return cachedMcpRoots;
     if (mcpRootsInFlight) return mcpRootsInFlight;
-    mcpRootsInFlight = (async () => {
+    const epoch = rootsEpoch;
+    const currentFlight = (async () => {
       let timer = null;
       try {
         const timeoutPromise = new Promise((_, reject) => {
@@ -274,24 +284,33 @@ export function createMcpServer({
         reqPromise.catch(() => {});
         const res = await Promise.race([reqPromise, timeoutPromise]);
         const roots = Array.isArray(res?.roots) ? res.roots : [];
-        cachedMcpRoots = roots;
+        if (epoch === rootsEpoch) cachedMcpRoots = roots;
         return roots;
       } catch {
-        cachedMcpRoots = [];
+        if (epoch === rootsEpoch) cachedMcpRoots = [];
         return [];
       } finally {
         if (timer) clearTimeout(timer);
-        mcpRootsInFlight = null;
+        if (mcpRootsInFlight === currentFlight) mcpRootsInFlight = null;
       }
     })();
-    return mcpRootsInFlight;
+    mcpRootsInFlight = currentFlight;
+    return currentFlight;
   };
 
-  const resolveActiveWorkspace = async ({ projectDir, draftPath } = {}) => {
+  const resolveActiveWorkspace = async ({ projectDir, draftPath, notes } = {}) => {
     const hasProjectDir = projectDir !== undefined && projectDir !== null && String(projectDir).trim() !== '';
     const mcpRoots = hasProjectDir ? undefined : await getMcpRoots();
-    return resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd, env: activeEnv });
+    const root = resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd, env: activeEnv });
+    if (hasProjectDir && !root && notes) {
+      notes.push(`! Workspace "${projectDir}" is missing, symlinked, or excluded; using global pages folder.`);
+    }
+    return root;
   };
+
+  const lookupWorkspaceRoot = (filePath) => (
+    nonEmptyOption(filePath) ? Promise.resolve(null) : resolveActiveWorkspace()
+  );
 
   const recordBrokerUrl = (pageId, url) => {
     if (!url) return;
@@ -455,7 +474,7 @@ export function createMcpServer({
 
       // Mode B: Patch one panel in place.
       if (args.panel !== undefined) {
-        const workspaceRoot = await resolveActiveWorkspace({ projectDir: args.project_dir });
+        const workspaceRoot = await resolveActiveWorkspace({ projectDir: args.project_dir, notes });
         let target;
         if (args.page !== undefined || args.page_id !== undefined) {
           target = resolveExplicitPage(args, activeEnv, config, cwd, { workspaceRoot });
@@ -546,10 +565,13 @@ export function createMcpServer({
             return errorResult(`Cannot read draft_path "${args.draft_path}": ${e.message}`);
           }
         }
+        const hasExplicitProjectDir = args.project_dir !== undefined && args.project_dir !== null && String(args.project_dir).trim() !== '';
         const workspaceRoot = await resolveActiveWorkspace({
           projectDir: args.project_dir,
           draftPath: resolvedDraftPath,
+          notes,
         });
+        const explicitWorkspaceRoot = hasExplicitProjectDir ? workspaceRoot : null;
         const storageMode = resolveStorageMode(activeEnv, config);
         let replaced = null;
         if (args.replace !== undefined) {
@@ -558,7 +580,7 @@ export function createMcpServer({
           replaced = found.filePath;
         }
         const replacedWs = replaced ? workspaceRootFromPagePath(replaced, activeEnv) : null;
-        const effectiveCodeDir = workspaceRoot ?? replacedWs?.workspaceRoot ?? cwd;
+        const effectiveCodeDir = explicitWorkspaceRoot ?? replacedWs?.workspaceRoot ?? workspaceRoot ?? cwd;
         const baseDir = resolvedDraftPath ? dirname(resolvedDraftPath) : effectiveCodeDir;
 
         await loadMath(src);
@@ -620,8 +642,8 @@ export function createMcpServer({
           const wsKey = normalizeForCompare(workspaceRoot);
           const wsCap = captureCli(({ fail }) => workspaceOutputPath(workspaceRoot, {
             title: nameSource(result.meta),
-            file: args.file ?? result.meta.file,
-            session: args.session ?? result.meta.session,
+            file: nonEmptyOption(args.file) ?? nonEmptyOption(result.meta.file),
+            session: nonEmptyOption(args.session) ?? nonEmptyOption(result.meta.session),
             boundSessionDir: boundSessionByWorkspace.get(wsKey),
             env: activeEnv,
             fail,
@@ -658,7 +680,9 @@ export function createMcpServer({
         }
         const savedWs = workspaceRootFromPagePath(savedPath, activeEnv);
         if (savedWs) {
-          boundSessionByWorkspace.set(normalizeForCompare(savedWs.workspaceRoot), dirname(savedPath));
+          if (!replacedWs) {
+            boundSessionByWorkspace.set(normalizeForCompare(savedWs.workspaceRoot), dirname(savedPath));
+          }
           registerWorkspace(savedWs.workspaceRoot, activeEnv);
         }
         const wsMeta = workspaceMetaForFile(savedPath, activeEnv);
@@ -698,7 +722,7 @@ export function createMcpServer({
       }
 
       // Mode C / D: Open explicit page/page_id, or launch latest (empty state if none exist).
-      const workspaceRoot = await resolveActiveWorkspace({ projectDir: args.project_dir });
+      const workspaceRoot = await resolveActiveWorkspace({ projectDir: args.project_dir, notes });
       let target = null;
       if (args.page !== undefined || args.page_id !== undefined) {
         target = resolveExplicitPage(args, activeEnv, config, cwd, { workspaceRoot });
@@ -928,7 +952,7 @@ export function createMcpServer({
     async ({ pageId, filePath }) => {
       const themes = loadThemes(amHome(activeEnv));
       const config = loadConfig({ fail: () => {}, env: activeEnv, themes });
-      const workspaceRoot = await resolveActiveWorkspace();
+      const workspaceRoot = await lookupWorkspaceRoot(filePath);
       const found = findPageById(pageId, activeEnv, config, { workspaceRoot, filePath });
       if (!found) return errorResult(`Unknown or invalid pageId "${pageId}".`);
       let html;
@@ -978,7 +1002,7 @@ export function createMcpServer({
     async ({ pageId, filePath, patch }) => {
       const themes = loadThemes(amHome(activeEnv));
       const config = loadConfig({ fail: () => {}, env: activeEnv, themes });
-      const workspaceRoot = await resolveActiveWorkspace();
+      const workspaceRoot = await lookupWorkspaceRoot(filePath);
       const found = findPageById(pageId, activeEnv, config, { workspaceRoot, filePath });
       if (!found) return errorResult(`Unknown or invalid pageId "${pageId}".`);
       const wsInfo = workspaceRootFromPagePath(found.filePath, activeEnv);
@@ -1010,7 +1034,7 @@ export function createMcpServer({
     async ({ pageId, filePath, renderId }) => {
       const themes = loadThemes(amHome(activeEnv));
       const config = loadConfig({ fail: () => {}, env: activeEnv, themes });
-      const workspaceRoot = await resolveActiveWorkspace();
+      const workspaceRoot = await lookupWorkspaceRoot(filePath);
       const found = findPageById(pageId, activeEnv, config, { workspaceRoot, filePath });
       if (!found) return errorResult(`Unknown or invalid pageId "${pageId}".`);
       const wsInfo = workspaceRootFromPagePath(found.filePath, activeEnv);

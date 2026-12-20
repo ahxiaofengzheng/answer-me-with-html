@@ -110,9 +110,14 @@ test('englishSlug: extracts ASCII slugs, trims cleanly at word boundary, and fal
   assert.equal(hardCut, singleLongToken.slice(0, 40));
 });
 
-test('sessionDateStamp: formats local YYYY-MM-DD deterministically', () => {
+test('sessionDateStamp: formats local YYYY-MM-DD deterministically and guards invalid Dates', () => {
   assert.equal(sessionDateStamp(new Date(2026, 0, 5, 8, 9, 10)), '2026-01-05');
   assert.equal(sessionDateStamp(new Date(2026, 11, 20, 23, 59, 59)), '2026-12-20');
+  const today = sessionDateStamp(new Date());
+  assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(sessionDateStamp(new Date('not-a-date')), today);
+  assert.equal(sessionDateStamp('not-a-date'), today);
+  assert.equal(sessionDateStamp(null), today);
 });
 
 test('resolveSessionDir: builds dated English folders, preserves date prefix, sanitizes separators, and reuses boundSessionDir', () => {

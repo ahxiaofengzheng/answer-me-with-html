@@ -788,6 +788,14 @@ test('render: file: is not shown in the page header meta line', () => {
   assert.doesNotMatch(head, /my-topic/);
 });
 
+test('render: session: is parsed into meta.session and not shown in the page header meta line', () => {
+  const { html, meta } = renderDoc('---\ntitle: T\nsession: dsh-broker\nauthor: Cyan\n---\n## A one\nText.\n');
+  assert.equal(meta.session, 'dsh-broker');
+  const head = html.match(/<header class="am-head">[\s\S]*?<\/header>/)[0];
+  assert.match(head, /Cyan/);
+  assert.doesNotMatch(head, /dsh-broker|\bsession\b/);
+});
+
 test('render: a front matter field whose value is a hex color stays out of the meta line and warns with its line', () => {
   const src = "---\ntitle: T\naccent: '#1d4ed8'\nauthor: Cyan\nfill: '#fff'\nbg: '#1122334a'\nrev: '#abc'\n---\n## A one\nText.\n";
   const { html, stats } = renderDoc(src);

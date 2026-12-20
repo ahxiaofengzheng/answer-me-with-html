@@ -932,6 +932,84 @@ test('serve workspace: /wp/, /wr/ state with pageVersionForFile, /we/ live reloa
   } finally {
     stream.close();
   }
+
+  // 6. Negative method (405), OPTIONS preflight (204), and Origin/Sec-Fetch-Dest (404) checks across /wp/, /we/, /wr/
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const wpBadMethod = await reqOn(wpPath, { method });
+    assert.equal(wpBadMethod.status, 405, `/wp/ ${method}`);
+    assert.equal(wpBadMethod.headers.allow, 'GET, HEAD');
+    const weBadMethod = await reqOn(wePath, { method });
+    assert.equal(weBadMethod.status, 405, `/we/ ${method}`);
+    assert.equal(weBadMethod.headers.allow, 'GET');
+  }
+  const wrPost = await reqOn(wrPath, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(wrPost.status, 405);
+  assert.equal(wrPost.headers.allow, 'PUT, OPTIONS');
+
+  const wrOptions = await reqOn(wrPath, { method: 'OPTIONS' });
+  assert.equal(wrOptions.status, 204);
+  assert.equal(wrOptions.headers['access-control-allow-origin'], 'null');
+  assert.equal(wrOptions.headers['access-control-allow-methods'], 'PUT, OPTIONS');
+
+  for (const badHeaders of [
+    { Origin: 'https://example.test' },
+    { 'Sec-Fetch-Dest': 'document' },
+  ]) {
+    assert.equal((await reqOn(wePath, { headers: badHeaders })).status, 404);
+    assert.equal((await reqOn(wrPath, { method: 'PUT', headers: { ...badHeaders, 'Content-Type': 'application/json' }, body: '{}' })).status, 404);
+  }
+});
+
+test('serve workspace: non-loopback Host strips .am-update notice on /wp/ while loopback keeps it', async () => {
+  const wsHome = mkdtempSync(join(tmpdir(), 'am-serve-ws-host-'));
+  const repo = mkdtempSync(join(tmpdir(), 'am-serve-ws-host-repo-'));
+  const wsEnv = { AM_HOME: wsHome };
+  const session = '2026-12-20-update';
+  const file = '01-update.html';
+  const sessionDir = join(repo, '.answer-me-with-html', session);
+  mkdirSync(sessionDir, { recursive: true });
+  const update = { latest: '0.9.0', current: '0.5.0', command: 'npx skills update answer-me-with-html -y' };
+  const pageHtml = renderDoc('---\nlang: en\n---\n## A Update\nBody.', {}, {}, { update }).html;
+  writeFileSync(join(sessionDir, file), pageHtml);
+
+  const pubSrv = await startServer({
+    home: wsHome,
+    port: 0,
+    publicUrl: 'https://render.example',
+    workspaceDirs: [repo],
+    env: wsEnv,
+  });
+  try {
+    const wsKey = workspaceKey(repo);
+    const wpPath = `/wp/${pageToken(pubSrv.secret, wsTokenScope(wsKey, session), file)}/${wsKey}/${session}/${file}`;
+    const getWithHost = (host) => new Promise((resolve, reject) => {
+      const req = request({
+        hostname: '127.0.0.1',
+        port: pubSrv.port,
+        path: wpPath,
+        headers: { Host: host },
+        setHost: false,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    const localRes = await getWithHost(`127.0.0.1:${pubSrv.port}`);
+    assert.equal(localRes.status, 200);
+    assert.match(localRes.body, /id="am-update"/);
+
+    const remoteRes = await getWithHost('render.example');
+    assert.equal(remoteRes.status, 200);
+    assert.doesNotMatch(remoteRes.body, /<button[^>]*data-am="(update|copy-text)"|id="am-update"/);
+  } finally {
+    await pubSrv.close();
+    rmSync(wsHome, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 test('serve workspace: dynamic workspaces.json lookup without workspaceDirs, and workspaceDirs scoping rejects other repos', async () => {

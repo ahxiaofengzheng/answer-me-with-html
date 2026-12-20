@@ -36,7 +36,7 @@ const TRUE = new Set(['on', 'true', 'yes', '1', '开', '开启', '打开']); // 
 const FALSE = new Set(['off', 'false', 'no', '0', '关', '关闭']); // lang-ok: accepted Chinese input aliases
 
 export function amHome(env = process.env) {
-  return env.AM_HOME || defaultHome();
+  return String(env?.AM_HOME ?? '').trim() || defaultHome();
 }
 
 // The folder generated pages go into: pages_dir when set, else pages/ of the data directory. A leading ~ is the user's home folder;
@@ -58,7 +58,14 @@ export function configPath(env = process.env) {
 export function resolveStorageMode(env = process.env, config = readConfig(env)) {
   const pages = config?.values?.pages_dir;
   if (pages && String(pages).trim()) return 'global';
-  if (config?.stored && Object.hasOwn(config.stored, 'storage')) return config.values?.storage || 'workspace';
+  if (
+    config?.stored
+    && Object.hasOwn(config.stored, 'storage')
+    && typeof config.stored.storage === 'string'
+    && CONFIG_KEYS.storage.choices.includes(config.stored.storage.trim())
+  ) {
+    return config.values?.storage || config.stored.storage.trim();
+  }
   if (env?.AM_HOME && String(env.AM_HOME).trim()) return 'global';
   return 'workspace';
 }

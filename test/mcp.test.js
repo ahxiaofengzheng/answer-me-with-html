@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { request } from 'node:http';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, utimesSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, utimesSync, existsSync, symlinkSync, chmodSync } from 'node:fs';
 import { join, basename, dirname, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -1834,6 +1834,288 @@ test('workspace mode: cross-repo duplicate pageId disambiguation via filePath an
       assert.ok(oldWsPage.structuredContent.html.includes('Alpha repo.'));
     } finally {
       await globalPair.close();
+    }
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('workspace mode: listRoots/list_changed race guard, session binding preservation on replace, codeDir precedence, and flat filePath extension check', async () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'workspace' }));
+    const env = makeIsolatedEnv(home);
+    const outsideDir = join(base, 'outside');
+    const repoA = join(base, 'repo-a');
+    const repoB = join(base, 'repo-b');
+    const repoC = join(base, 'repo-c');
+    for (const r of [outsideDir, repoA, repoB, repoC]) mkdirSync(r, { recursive: true });
+    for (const r of [repoA, repoB, repoC]) {
+      mkdirSync(join(r, '.git'), { recursive: true });
+      mkdirSync(join(r, 'src'), { recursive: true });
+    }
+    writeFileSync(join(repoA, 'src', 'info.js'), 'export const sourceRepo = 1001;\n');
+    writeFileSync(join(repoB, 'src', 'info.js'), 'export const sourceRepo = 2002;\n');
+    writeFileSync(join(repoC, 'src', 'info.js'), 'export const sourceRepo = 3003;\n');
+
+    // 1. listRoots vs notifications/roots/list_changed race guard
+    let rootsCalls = 0;
+    const deferred = [];
+    const racePair = await connectPair({
+      home,
+      env,
+      cwd: outsideDir,
+      capabilities: { roots: { listChanged: true } },
+      setupClient: (client) => {
+        client.setRequestHandler(ListRootsRequestSchema, () => new Promise((resolveRoot) => {
+          rootsCalls += 1;
+          deferred.push(resolveRoot);
+        }));
+      },
+    });
+    try {
+      const p1 = racePair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, session: 'race-one', file: 'first' },
+      });
+      while (deferred.length < 1) await new Promise((r) => setTimeout(r, 10));
+
+      // Invalidate roots while flight #1 is still pending, resolve #1 BEFORE flight #2 starts -> must NOT cache repoA
+      await racePair.client.notification({ method: 'notifications/roots/list_changed' });
+      await racePair.client.listTools(); // barrier ensures server processed list_changed
+      deferred[0]({ roots: [{ uri: pathToFileURL(repoA).href }] });
+      await p1;
+
+      // Next render starts flight #2 (must not have cached stale repoA)
+      const p2 = racePair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, session: 'race-two', file: 'second' },
+      });
+      while (deferred.length < 2) await new Promise((r) => setTimeout(r, 10));
+
+      // Invalidate again while flight #2 is pending and start flight #3 concurrently
+      await racePair.client.notification({ method: 'notifications/roots/list_changed' });
+      await racePair.client.listTools();
+      const p3 = racePair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, session: 'race-three', file: 'third' },
+      });
+      while (deferred.length < 3) await new Promise((r) => setTimeout(r, 10));
+
+      // Resolve stale flight #2 while flight #3 is still in flight; must NOT clear mcpRootsInFlight or cache repoA
+      deferred[1]({ roots: [{ uri: pathToFileURL(repoA).href }] });
+      await p2;
+
+      const p3b = racePair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, session: 'race-three', file: 'third-b' },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(rootsCalls, 3, 'flight #2 finally must not clear flight #3 in-flight promise');
+
+      deferred[2]({ roots: [{ uri: pathToFileURL(repoB).href }] });
+      const [r3, r3b] = await Promise.all([p3, p3b]);
+      assert.equal(r3.structuredContent.workspaceRoot, resolve(repoB));
+      assert.equal(r3b.structuredContent.workspaceRoot, resolve(repoB));
+
+      // Next render uses cached repoB (still 3 listRoots calls)
+      const r4 = await racePair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, file: 'fourth' },
+      });
+      assert.equal(r4.structuredContent.workspaceRoot, resolve(repoB));
+      assert.equal(rootsCalls, 3);
+    } finally {
+      await racePair.close();
+    }
+
+    // 2. Replacing older session does not hijack boundSessionByWorkspace, codeDir precedence, and backslash replace + whitespace file/session
+    const today = sessionDateStamp();
+    const pair = await connectPair({ home, env, cwd: repoA });
+    try {
+      // Seed older session in repoA and repoB page
+      const oldSessDir = join(repoA, '.answer-me-with-html', '2026-12-19-old-topic');
+      mkdirSync(oldSessDir, { recursive: true });
+      const oldPage = join(oldSessDir, '01-old.html');
+      writeFileSync(oldPage, '<!doctype html><html><head><title>Old</title></head><body>Old</body></html>');
+
+      const cur1 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, session: 'current-topic', file: 'first' },
+      });
+      assert.equal(cur1.structuredContent.session, `${today}-current-topic`);
+
+      // Replace older session page via backslash scoped ID
+      const repOld = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { replace: '2026-12-19-old-topic\\01-old', draft: VALID_DRAFT },
+      });
+      assert.equal(repOld.isError, undefined);
+      assert.equal(repOld.structuredContent.filePath, resolve(oldPage));
+
+      // Omitting session must stay bound to current-topic, not 2026-12-19-old-topic
+      const cur2 = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, file: 'second' },
+      });
+      assert.equal(cur2.structuredContent.session, `${today}-current-topic`);
+      assert.equal(
+        cur2.structuredContent.filePath,
+        resolve(repoA, '.answer-me-with-html', `${today}-current-topic`, '02-second.html'),
+      );
+
+      // Whitespace session/file do not override frontmatter session:/file:
+      const fmDraft = `---\ntitle: Ignored\nsession: fm-sess\nfile: fm-file\nstyle: off\n---\n\n## A\n\nBody.\n`;
+      const fmRes = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: fmDraft, session: '   ', file: '   ' },
+      });
+      assert.equal(fmRes.isError, undefined);
+      assert.equal(fmRes.structuredContent.pageId, `${today}-fm-sess/01-fm-file`);
+
+      // Create page in repoB, then replace it from cwd=repoA without project_dir -> codeDir resolves to repoB
+      const bPageRes = await pair.client.callTool({
+        name: 'am_render',
+        arguments: {
+          draft: '---\ntitle: B Code\nstyle: off\n---\n\n## Code\n\n```js src=src/info.js\n```\n',
+          project_dir: repoB,
+          session: 'b-code',
+          file: 'info',
+        },
+      });
+      assert.ok(bPageRes.structuredContent.html.includes('sourceRepo = 2002'));
+      const repFromA = await pair.client.callTool({
+        name: 'am_render',
+        arguments: {
+          replace: bPageRes.structuredContent.filePath,
+          draft: '---\ntitle: B Code\nstyle: off\n---\n\n## Code\n\n```js src=src/info.js\n```\n',
+        },
+      });
+      assert.ok(repFromA.structuredContent.html.includes('sourceRepo = 2002'));
+
+      // Explicit project_dir overrides replacedWs.workspaceRoot for codeDir
+      const repWithExplicitC = await pair.client.callTool({
+        name: 'am_render',
+        arguments: {
+          replace: bPageRes.structuredContent.filePath,
+          project_dir: repoC,
+          draft: '---\ntitle: C Override\nstyle: off\n---\n\n## Code\n\n```js src=src/info.js\n```\n',
+        },
+      });
+      assert.ok(repWithExplicitC.structuredContent.html.includes('sourceRepo = 3003'));
+    } finally {
+      await pair.close();
+    }
+
+    // 3. findPageById flat filePath override rejects non-.html and .html files
+    const flatPages = join(home, 'pages');
+    mkdirSync(flatPages, { recursive: true });
+    writeFileSync(join(flatPages, 'plain'), 'not html');
+    writeFileSync(join(flatPages, '.html'), 'dot html');
+    assert.equal(findPageById('plain', env, { values: {} }, { filePath: join(flatPages, 'plain') }), null);
+    assert.equal(findPageById('.html', env, { values: {} }, { filePath: join(flatPages, '.html') }), null);
+  } finally {
+    cleanupHome(base);
+  }
+});
+
+test('workspace mode: am_app_* skips listRoots when filePath is given, and invalid project_dir or blocked .answer-me-with-html falls back with ! notice', async () => {
+  const base = makeHome();
+  try {
+    const home = join(base, 'am-home');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ storage: 'workspace' }));
+    const env = makeIsolatedEnv(home);
+    const outsideDir = join(base, 'outside-app');
+    const repo = join(base, 'repo-app');
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(join(repo, '.git'), { recursive: true });
+
+    let rootsCalls = 0;
+    const pair = await connectPair({
+      home,
+      env,
+      cwd: outsideDir,
+      capabilities: { roots: {} },
+      setupClient: (client) => {
+        client.setRequestHandler(ListRootsRequestSchema, async () => {
+          rootsCalls += 1;
+          return { roots: [] };
+        });
+      },
+    });
+    try {
+      const rendered = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, project_dir: repo, session: 'app-check', file: 'one' },
+      });
+      assert.equal(rendered.isError, undefined);
+      assert.equal(rootsCalls, 0);
+      const { pageId, filePath } = rendered.structuredContent;
+
+      // am_app_get_page, am_app_save_state, am_app_open_browser with filePath must NOT trigger listRoots
+      const got = await pair.client.callTool({ name: 'am_app_get_page', arguments: { pageId, filePath } });
+      assert.equal(got.isError, undefined);
+      const saved = await pair.client.callTool({
+        name: 'am_app_save_state',
+        arguments: { pageId, filePath, patch: { reply: { comments: { A: 'ok' } } } },
+      });
+      assert.equal(saved.isError, undefined);
+      const opened = await pair.client.callTool({ name: 'am_app_open_browser', arguments: { pageId, filePath } });
+      assert.equal(opened.isError, undefined);
+      assert.equal(rootsCalls, 0, 'am_app_* with filePath must skip listRoots');
+
+      // Invalid / missing and excluded project_dir emit non-fatal ! diagnostic warning and fall back to global pages/
+      for (const badProject of [join(base, 'missing-project'), homedir()]) {
+        const res = await pair.client.callTool({
+          name: 'am_render',
+          arguments: { draft: VALID_DRAFT, project_dir: badProject },
+        });
+        assert.equal(res.isError, undefined);
+        assert.equal(res.structuredContent.scope, 'global');
+        assert.ok(res.structuredContent.filePath.startsWith(join(home, 'pages')));
+        const text = res.content.map((c) => c.text).join('\n');
+        assert.match(text, /^! Workspace .+ is missing, symlinked, or excluded; using global pages folder\./m);
+      }
+
+      // Blocked session path inside .answer-me-with-html falls back to global pages/ with ! notice
+      const blockedRepo = join(base, 'repo-blocked');
+      mkdirSync(join(blockedRepo, '.git'), { recursive: true });
+      ensureWorkspacePagesDir(blockedRepo, env);
+      const today = sessionDateStamp();
+      writeFileSync(join(blockedRepo, '.answer-me-with-html', `${today}-blocked-sess`), 'blocking regular file');
+      const blockedRes = await pair.client.callTool({
+        name: 'am_render',
+        arguments: { draft: VALID_DRAFT, project_dir: blockedRepo, session: 'blocked-sess' },
+      });
+      assert.equal(blockedRes.isError, undefined);
+      assert.equal(blockedRes.structuredContent.scope, 'global');
+      assert.ok(blockedRes.structuredContent.filePath.startsWith(join(home, 'pages')));
+      assert.match(blockedRes.content.map((c) => c.text).join('\n'), /^! Workspace pages folder unavailable .*falling back to global pages folder\./m);
+
+      // POSIX read-only .answer-me-with-html fallback check
+      if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+        const roRepo = join(base, 'repo-ro');
+        mkdirSync(join(roRepo, '.git'), { recursive: true });
+        const ensured = ensureWorkspacePagesDir(roRepo, env);
+        assert.equal(ensured.ok, true);
+        chmodSync(ensured.workspacePagesRoot, 0o500);
+        try {
+          const roRes = await pair.client.callTool({
+            name: 'am_render',
+            arguments: { draft: VALID_DRAFT, project_dir: roRepo, session: 'ro-sess' },
+          });
+          assert.equal(roRes.isError, undefined);
+          assert.equal(roRes.structuredContent.scope, 'global');
+          assert.match(roRes.content.map((c) => c.text).join('\n'), /^! Workspace pages folder unavailable .*falling back to global pages folder\./m);
+        } finally {
+          chmodSync(ensured.workspacePagesRoot, 0o700);
+        }
+      }
+    } finally {
+      await pair.close();
     }
   } finally {
     cleanupHome(base);

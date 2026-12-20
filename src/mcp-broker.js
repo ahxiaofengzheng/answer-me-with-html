@@ -269,8 +269,9 @@ function validBrokerTargetPaths({ pagesDir, filePath, workspaceRoot, requireExis
   if (filePath && !validPathKind(filePath, 'file', { requireExist })) return false;
   if (workspaceRoot && !validPathKind(workspaceRoot, 'dir', { requireExist })) return false;
   const parentDir = dirname(pagesDir);
-  if (basename(parentDir) === '.answer-me-with-html' && !validPathKind(parentDir, 'dir', { requireExist })) {
-    return false;
+  if (basename(parentDir) === '.answer-me-with-html') {
+    if (!validPathKind(parentDir, 'dir', { requireExist })) return false;
+    if (!workspaceRoot && !validPathKind(dirname(parentDir), 'dir', { requireExist })) return false;
   }
   return true;
 }

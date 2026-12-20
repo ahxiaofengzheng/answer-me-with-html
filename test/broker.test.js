@@ -1563,7 +1563,7 @@ test('broker: workspace isolation separates tokens, SSE watchers, PUT/GET mcp-st
     const keyB = stateKeyForPage(scopedId, fileB, { workspace: true });
     assert.ok(existsSync(join(home, 'mcp-state', `${keyA}.json`)));
     assert.ok(existsSync(join(home, 'mcp-state', `${keyB}.json`)));
-    assert.equal(existsSync(join(home, 'mcp-state', `${fileName}`)), false);
+    assert.equal(existsSync(join(home, 'mcp-state', `${basename(fileName, '.html')}.json`)), false);
 
     const pageA = await httpRequest({
       port: broker.port,
@@ -1746,6 +1746,94 @@ test('broker: rejects symlinked page files on register_page', {
     assert.deepEqual(symErr, { type: 'error', id: 'rp-symlink', error: 'invalid_page' });
   } finally {
     await ipc.close();
+    await broker.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+const canBrokerDirSymlink = (() => {
+  const probe = mkdtempSync(join(tmpdir(), 'am-broker-dlink-'));
+  const target = join(probe, 't');
+  mkdirSync(target);
+  try {
+    symlinkSync(target, join(probe, 'l'), process.platform === 'win32' ? 'junction' : 'dir');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
+
+test('broker: rejects symlinked workspace repo root when workspaceRoot is omitted on register_page', {
+  skip: canBrokerDirSymlink ? false : 'cannot create directory links/symlinks in this environment',
+}, async () => {
+  const base = mkdtempSync(join(tmpdir(), 'am-broker-ws-sym-'));
+  const home = join(base, 'am-home');
+  const env = makeEnv(home);
+  const realRepo = join(base, 'real-repo');
+  const sessionDir = join(realRepo, '.answer-me-with-html', '2026-12-20-topic');
+  mkdirSync(sessionDir, { recursive: true });
+  const realPage = join(sessionDir, '01-overview.html');
+  writeFileSync(realPage, '<html></html>');
+  const linkRepo = join(base, 'link-repo');
+  symlinkSync(realRepo, linkRepo, process.platform === 'win32' ? 'junction' : 'dir');
+  const linkedSessionDir = join(linkRepo, '.answer-me-with-html', '2026-12-20-topic');
+  const linkedPage = join(linkedSessionDir, '01-overview.html');
+
+  const broker = await startBroker({ home, env, idleMs: 2000 });
+  const ipc = await connectIpcClient(broker.ipcPath);
+  try {
+    ipc.send({ type: 'register', sessionId: 'sess-ws-sym', label: 'WsSym', cwd: base, pid: 9202, pagesDir: join(home, 'pages') });
+    await ipc.nextMessage();
+    ipc.send({
+      type: 'register_page',
+      id: 'rp-ws-sym',
+      sessionId: 'sess-ws-sym',
+      pageId: '2026-12-20-topic/01-overview',
+      filePath: linkedPage,
+      pagesDir: linkedSessionDir,
+    });
+    const err = await ipc.nextMessage();
+    assert.deepEqual(err, { type: 'error', id: 'rp-ws-sym', error: 'invalid_page' });
+  } finally {
+    await ipc.close();
+    await broker.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('broker-client: ignores whitespace-only workspaceRoot on registerPage', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'am-broker-ws-trim-'));
+  const home = join(base, 'am-home');
+  const env = makeEnv(home);
+  const pagesDir = join(home, 'pages');
+  mkdirSync(pagesDir, { recursive: true });
+  const pageFile = join(pagesDir, 'flat-note.html');
+  writeFileSync(pageFile, '<!doctype html><html><body>Flat</body></html>');
+
+  const broker = await startBroker({ home, env, idleMs: 2000 });
+  const client = createBrokerClient({ home, env, cwd: base, pagesDir, clientInfo: { name: 'test-client' } });
+  try {
+    await client.connect();
+    const reg = await client.registerPage({
+      pageId: 'flat-note',
+      filePath: pageFile,
+      pagesDir,
+      workspaceRoot: '   ',
+    });
+    assert.ok(reg.url);
+    const putRes = await httpRequest({
+      port: broker.port,
+      path: `/r/${reg.token}/flat-note.html`,
+      method: 'PUT',
+      headers: { Origin: 'null', 'Sec-Fetch-Dest': 'empty', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reply: { comments: { a: 'flat-ok' } } }),
+    });
+    assert.equal(putRes.status, 204);
+    assert.equal(existsSync(join(home, 'mcp-state', 'flat-note.json')), true);
+  } finally {
+    await client.close();
     await broker.close();
     rmSync(base, { recursive: true, force: true });
   }

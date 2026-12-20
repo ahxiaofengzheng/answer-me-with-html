@@ -7,7 +7,7 @@ import { renderDoc, RenderError, LintError } from './render.js';
 import { formatWarning } from './lint/ste.js';
 import { amHome, readConfig } from './config.js';
 import { ensureHome, tempHome, checkedTempHome, UnsafeTempHome } from './home.js';
-import { ensureWorkspacePagesDir, workspaceRootFromPagePath } from './workspaces.js';
+import { ensureWorkspacePagesDir, workspaceRootFromPagePath, samePath } from './workspaces.js';
 import { renameOver, isDenied } from './sys.js';
 import { loadMath } from './math-load.js';
 import { replacePanel, PatchError } from './patch.js';
@@ -45,8 +45,8 @@ export function draftName(src) {
   return nameSource({ file: frontmatterValue(src, 'file'), title: draftTitle(src) });
 }
 
-const normalizeForCompare = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
-const samePath = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
+/** Return a trimmed non-empty string option, or undefined when missing or whitespace-only. */
+export const nonEmptyOption = (v) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
 export function slug(title) {
   const s = String(title || '').replace(/[^A-Za-z0-9]+/g, '-').toLowerCase().replace(/^-+|-+$/g, '');
@@ -73,7 +73,8 @@ export function englishSlug(raw, maxLen = 40, fallback = 'page') {
 
 /** Format a Date as local YYYY-MM-DD for workspace session folder names. */
 export function sessionDateStamp(date = new Date()) {
-  const d = date instanceof Date ? date : new Date(date);
+  const raw = date == null ? new Date() : (date instanceof Date ? date : new Date(date));
+  const d = Number.isNaN(raw.getTime()) ? new Date() : raw;
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
@@ -318,14 +319,7 @@ export function pagePath(arg, ctx, pages = join(amHome(ctx?.env), 'pages'), { wo
 
   if (!allowWorkspace) return false;
   const ws = workspaceRootFromPagePath(path, env);
-  if (!ws) return false;
-  if (workspaceRoot && typeof workspaceRoot === 'string') {
-    const rootStat = lstatSync(resolve(workspaceRoot), { throwIfNoEntry: false });
-    if (samePath(ws.workspaceRoot, workspaceRoot) && rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
-      return false;
-    }
-  }
-  return path;
+  return ws ? path : false;
 }
 
 export const hasRetryWarnings = (result) => result.warnings.length > 0 || (result.stats.codeWarnings ?? []).length > 0 || (result.stats.refWarnings ?? []).length > 0 || (result.stats.mathWarnings ?? []).length > 0;

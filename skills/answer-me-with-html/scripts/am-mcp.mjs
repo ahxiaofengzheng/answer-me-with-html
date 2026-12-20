@@ -47102,7 +47102,7 @@ function frontmatterLine(source, key) {
   const found = lines.slice(1, end === -1 ? 1 : end).map((l3, i) => stripLineComment(l3).trim().match(FRONT_ENTRY)?.[1] === key ? i + 2 : 0).filter(Boolean);
   return found.at(-1) ?? 0;
 }
-var KNOWN_KEYS = /* @__PURE__ */ new Set([...Object.keys(DEFAULT_META), "subtitle", "lang", "file"]);
+var KNOWN_KEYS = /* @__PURE__ */ new Set([...Object.keys(DEFAULT_META), "subtitle", "lang", "file", "session"]);
 var HEX_COLOR = /^#(?=[0-9]*[a-f])(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
 function parseFrontmatter(lines, base, allowed, notes) {
   if (lines[0]?.trim() !== "---") return { meta: { ...base }, bodyStart: 0 };
@@ -47404,7 +47404,7 @@ function panelHtml(panel, { cols = 3, grid = true, hints = {}, attrs: extra = ""
 ${head}<div class="am-panel-body">${panel.html}</div>
 </section>`;
 }
-var RESERVED = /* @__PURE__ */ new Set(["template", "theme", "style", "mode", "cols", "title", "subtitle", "lang", "outline", "file"]);
+var RESERVED = /* @__PURE__ */ new Set(["template", "theme", "style", "mode", "cols", "title", "subtitle", "lang", "outline", "file", "session"]);
 function headHtml(meta3, introHtml, language = {}) {
   const extras = Object.entries(meta3).filter(([k, v]) => !RESERVED.has(k) && v !== "");
   const names = language.metaKeys ?? {};
@@ -49183,7 +49183,7 @@ var CONFIG_KEYS = Object.freeze({
 var TRUE = /* @__PURE__ */ new Set(["on", "true", "yes", "1", "\u5F00", "\u5F00\u542F", "\u6253\u5F00"]);
 var FALSE = /* @__PURE__ */ new Set(["off", "false", "no", "0", "\u5173", "\u5173\u95ED"]);
 function amHome(env = process.env) {
-  return env.AM_HOME || defaultHome();
+  return String(env?.AM_HOME ?? "").trim() || defaultHome();
 }
 function pagesDir(env = process.env, config2 = {}) {
   const values = config2 && typeof config2 === "object" && config2.values ? config2.values : config2;
@@ -49199,7 +49199,9 @@ function configPath(env = process.env) {
 function resolveStorageMode(env = process.env, config2 = readConfig(env)) {
   const pages = config2?.values?.pages_dir;
   if (pages && String(pages).trim()) return "global";
-  if (config2?.stored && Object.hasOwn(config2.stored, "storage")) return config2.values?.storage || "workspace";
+  if (config2?.stored && Object.hasOwn(config2.stored, "storage") && typeof config2.stored.storage === "string" && CONFIG_KEYS.storage.choices.includes(config2.stored.storage.trim())) {
+    return config2.values?.storage || config2.stored.storage.trim();
+  }
   if (env?.AM_HOME && String(env.AM_HOME).trim()) return "global";
   return "workspace";
 }
@@ -49436,42 +49438,43 @@ function orderMcpRoots(mcpRoots, cwd) {
   return [...enclosing, ...others];
 }
 function resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd = process.cwd(), env = process.env } = {}) {
+  const baseCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : process.cwd();
   if (projectDir !== void 0 && projectDir !== null && String(projectDir).trim() !== "") {
-    const target = resolve4(cwd, String(projectDir).trim());
+    const target = resolve4(baseCwd, String(projectDir).trim());
     if (isExcludedWorkspaceRoot(target, env) || !isDir(target)) return null;
     const gitRoot = findGitRootRaw(target, env);
     const chosen = gitRoot ?? target;
     return hasValidWorkspaceSlot(chosen) ? chosen : null;
   }
   if (draftPath !== void 0 && draftPath !== null && String(draftPath).trim() !== "") {
-    const fromDraft = findGitRoot(dirname2(resolve4(cwd, String(draftPath).trim())), env);
+    const fromDraft = findGitRoot(dirname2(resolve4(baseCwd, String(draftPath).trim())), env);
     if (fromDraft) return fromDraft;
   }
   if (Array.isArray(mcpRoots)) {
-    for (const candidate of orderMcpRoots(mcpRoots, cwd)) {
+    for (const candidate of orderMcpRoots(mcpRoots, baseCwd)) {
       const fromRoot = findGitRoot(candidate, env);
       if (fromRoot) return fromRoot;
     }
   }
-  if (cwd !== void 0 && cwd !== null && String(cwd).trim() !== "") {
-    return findGitRoot(resolve4(String(cwd).trim()), env);
+  if (typeof cwd === "string" && cwd.trim() !== "") {
+    return findGitRoot(resolve4(cwd.trim()), env);
   }
   return null;
 }
 function ensureWorkspacePagesDir(workspaceRoot, env = process.env) {
-  if (!workspaceRoot || typeof workspaceRoot !== "string") {
+  if (!workspaceRoot || typeof workspaceRoot !== "string" || !workspaceRoot.trim()) {
     return { ok: false, workspacePagesRoot: "", error: "Missing workspace root" };
   }
-  const root = resolve4(workspaceRoot);
+  const root = resolve4(workspaceRoot.trim());
   const workspacePagesRoot = join5(root, WS_DIR_NAME);
-  if (isExcludedWorkspaceRoot(root, env) || !isDir(root)) {
-    return { ok: false, workspacePagesRoot, error: `Invalid workspace root: ${root}` };
-  }
-  const existing = lstatSync3(workspacePagesRoot, { throwIfNoEntry: false });
-  if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
-    return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
-  }
   try {
+    if (isExcludedWorkspaceRoot(root, env) || !isDir(root)) {
+      return { ok: false, workspacePagesRoot, error: `Invalid workspace root: ${root}` };
+    }
+    const existing = lstatSync3(workspacePagesRoot, { throwIfNoEntry: false });
+    if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+      return { ok: false, workspacePagesRoot, error: `${workspacePagesRoot} is not a real directory` };
+    }
     mkdirSync2(workspacePagesRoot, { recursive: true });
     const created = lstatSync3(workspacePagesRoot, { throwIfNoEntry: false });
     if (!created || created.isSymbolicLink() || !created.isDirectory()) {
@@ -49509,7 +49512,11 @@ function readWorkspaceIndex(env = process.env) {
   for (const entry of entries) {
     if (!entry || typeof entry.root !== "string" || !entry.root.trim()) continue;
     const root = resolve4(entry.root);
-    if (isExcludedWithSet(root, excludedSet) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
+    try {
+      if (isExcludedWithSet(root, excludedSet) || !isDir(root) || !hasValidWorkspaceSlot(root)) continue;
+    } catch {
+      continue;
+    }
     const lastUsedAt = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : 0;
     const id = normalizeForCompare(root);
     const prev = byPath.get(id);
@@ -49665,8 +49672,7 @@ function draftTitle(src) {
 function nameSource({ file: file2, title }) {
   return /[A-Za-z0-9]/.test(String(file2 ?? "")) ? file2 : title;
 }
-var normalizeForCompare2 = (p) => process.platform === "win32" ? resolve5(p).toLowerCase() : resolve5(p);
-var samePath2 = (a, b) => normalizeForCompare2(a) === normalizeForCompare2(b);
+var nonEmptyOption = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
 function slug(title) {
   const s = String(title || "").replace(/[^A-Za-z0-9]+/g, "-").toLowerCase().replace(/^-+|-+$/g, "");
   if (!s) return "page";
@@ -49688,7 +49694,8 @@ function englishSlug(raw, maxLen = 40, fallback = "page") {
   return (at3 > 0 ? cut.slice(0, at3) : cut) || fallback;
 }
 function sessionDateStamp(date5 = /* @__PURE__ */ new Date()) {
-  const d = date5 instanceof Date ? date5 : new Date(date5);
+  const raw = date5 == null ? /* @__PURE__ */ new Date() : date5 instanceof Date ? date5 : new Date(date5);
+  const d = Number.isNaN(raw.getTime()) ? /* @__PURE__ */ new Date() : raw;
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
@@ -49735,7 +49742,7 @@ function resolveSessionDir(workspacePagesRoot, { session, topic, boundSessionDir
   if (typeof boundSessionDir === "string" && boundSessionDir.trim() !== "") {
     const resolvedBound = resolve5(boundSessionDir);
     const info = lstatSync4(resolvedBound, { throwIfNoEntry: false });
-    if (samePath2(dirname3(resolvedBound), wsRoot) && basename4(resolvedBound) && (!info || !info.isSymbolicLink() && info.isDirectory())) {
+    if (samePath(dirname3(resolvedBound), wsRoot) && basename4(resolvedBound) && (!info || !info.isSymbolicLink() && info.isDirectory())) {
       return { sessionDir: resolvedBound, sessionName: basename4(resolvedBound) };
     }
   }
@@ -49895,7 +49902,7 @@ function pagePath(arg, ctx, pages = join6(amHome(ctx?.env), "pages"), { workspac
   if (!name2.endsWith(".html") || name2 === ".html") return false;
   const folders = [resolve5(pages), resolve5(tempHome(env), "pages")];
   const parent = dirname3(path);
-  if (folders.some((f2) => samePath2(f2, parent))) {
+  if (folders.some((f2) => samePath(f2, parent))) {
     const dirStat = lstatSync4(parent, { throwIfNoEntry: false });
     if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) return false;
     const fileStat = lstatSync4(path, { throwIfNoEntry: false });
@@ -49904,14 +49911,7 @@ function pagePath(arg, ctx, pages = join6(amHome(ctx?.env), "pages"), { workspac
   }
   if (!allowWorkspace) return false;
   const ws = workspaceRootFromPagePath(path, env);
-  if (!ws) return false;
-  if (workspaceRoot && typeof workspaceRoot === "string") {
-    const rootStat = lstatSync4(resolve5(workspaceRoot), { throwIfNoEntry: false });
-    if (samePath2(ws.workspaceRoot, workspaceRoot) && rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
-      return false;
-    }
-  }
-  return path;
+  return ws ? path : false;
 }
 var hasRetryWarnings = (result) => result.warnings.length > 0 || (result.stats.codeWarnings ?? []).length > 0 || (result.stats.refWarnings ?? []).length > 0 || (result.stats.mathWarnings ?? []).length > 0;
 function shouldOpen(opts, env, config2) {
@@ -50164,7 +50164,6 @@ function withLiveReload(html, eventPath, serve, broker) {
 }
 function liveStreams(home, pages = resolve6(home, "pages")) {
   const channels = /* @__PURE__ */ new Map();
-  const normKey = (dir) => process.platform === "win32" ? resolve6(dir).toLowerCase() : resolve6(dir);
   const createChannel = (channelKey, watchDir, versionFn, pruneOnIdle) => {
     const streams = /* @__PURE__ */ new Map();
     const seen = /* @__PURE__ */ new Map();
@@ -50284,7 +50283,7 @@ function liveStreams(home, pages = resolve6(home, "pages")) {
     },
     openInDir(dir, file2, res, headers) {
       const resolvedDir = resolve6(dir);
-      const key = `dir:${normKey(resolvedDir)}`;
+      const key = `dir:${normalizeForCompare(resolvedDir)}`;
       let ch = channels.get(key);
       if (!ch) {
         ch = createChannel(key, resolvedDir, (f2) => dirFileVersion(resolvedDir, f2), true);
@@ -50362,8 +50361,6 @@ function computePending({ decisions = [], comments = [], remarks = [], sent = no
 // src/mcp-state.js
 var WS_DIR_NAME2 = ".answer-me-with-html";
 var SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-var normalizeForCompare3 = (p) => process.platform === "win32" ? resolve7(p).toLowerCase() : resolve7(p);
-var samePath3 = (a, b) => normalizeForCompare3(a) === normalizeForCompare3(b);
 function isRealDir(p) {
   const info = lstatSync5(p, { throwIfNoEntry: false });
   return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
@@ -50385,7 +50382,7 @@ function globalPageFolders(env = process.env, config2 = null) {
     const tmp = checkedTempHome({ env });
     if (tmp) {
       const tmpPages = resolve7(tmp, "pages");
-      if (!folders.some((f2) => samePath3(f2, tmpPages))) folders.push(tmpPages);
+      if (!folders.some((f2) => samePath(f2, tmpPages))) folders.push(tmpPages);
     }
   } catch {
   }
@@ -50407,7 +50404,7 @@ function candidateWorkspaceRoots(env = process.env, { workspaceRoot, includeInde
   const pushUnique = (rawRoot) => {
     const valid = validWorkspacePagesRoot(rawRoot, env);
     if (!valid) return;
-    if (!roots.some((r) => samePath3(r.root, valid.root))) roots.push(valid);
+    if (!roots.some((r) => samePath(r.root, valid.root))) roots.push(valid);
   };
   if (workspaceRoot) pushUnique(workspaceRoot);
   if (includeIndexed) {
@@ -50434,7 +50431,7 @@ function stateKeyForPage(pageId, filePath, { workspace } = {}) {
   if (!id) return null;
   if (workspace === true || id.includes("/")) {
     if (typeof filePath !== "string" || !filePath.trim()) return null;
-    const hash2 = createHash3("sha256").update(normalizeForCompare3(filePath)).digest("hex").slice(0, 24);
+    const hash2 = createHash3("sha256").update(normalizeForCompare(filePath)).digest("hex").slice(0, 24);
     return `ws-${hash2}`;
   }
   return id;
@@ -50450,10 +50447,12 @@ function findPageById(rawId, env = process.env, config2 = null, { workspaceRoot,
       const actualId = normalizePageId(`${ws.session}/${basename5(ws.fileName, ".html")}`);
       return actualId === id ? { pageId: id, filePath: resolved, workspaceRoot: ws.workspaceRoot } : null;
     }
+    const name2 = basename5(resolved);
+    if (!name2.endsWith(".html") || name2 === ".html") return null;
     const parent = dirname4(resolved);
-    if (!globalPageFolders(env, config2).some((f2) => samePath3(f2, parent))) return null;
+    if (!globalPageFolders(env, config2).some((f2) => samePath(f2, parent))) return null;
     if (!isRealDir(parent) || !isRealFile(resolved)) return null;
-    return normalizePageId(basename5(resolved)) === id ? { pageId: id, filePath: resolved, workspaceRoot: null } : null;
+    return normalizePageId(name2) === id ? { pageId: id, filePath: resolved, workspaceRoot: null } : null;
   }
   if (id.includes("/")) {
     const [session, stem] = id.split("/");
@@ -50486,7 +50485,7 @@ function resolveExplicitPage({ page, page_id }, env = process.env, config2 = nul
     if (!resolved || !isRealFile(resolved)) {
       return { error: `Page not found inside managed pages folder: "${page}".` };
     }
-    if (globalPageFolders(env, config2).some((f2) => samePath3(f2, dirname4(resolved)))) {
+    if (globalPageFolders(env, config2).some((f2) => samePath(f2, dirname4(resolved)))) {
       const pageId2 = normalizePageId(basename5(resolved));
       return pageId2 ? { pageId: pageId2, filePath: resolved, workspaceRoot: null } : { error: `Page not found inside managed pages folder: "${page}".` };
     }
@@ -50578,7 +50577,7 @@ function listManagedPages(env = process.env, config2 = null, limit = 50, { works
   const entries = [];
   const seen = /* @__PURE__ */ new Set();
   const addEntry = (entry) => {
-    const key = normalizeForCompare3(entry.filePath);
+    const key = normalizeForCompare(entry.filePath);
     if (seen.has(key)) return;
     seen.add(key);
     entries.push(entry);
@@ -50869,8 +50868,9 @@ function validBrokerTargetPaths({ pagesDir: pagesDir2, filePath, workspaceRoot, 
   if (filePath && !validPathKind(filePath, "file", { requireExist })) return false;
   if (workspaceRoot && !validPathKind(workspaceRoot, "dir", { requireExist })) return false;
   const parentDir = dirname5(pagesDir2);
-  if (basename6(parentDir) === ".answer-me-with-html" && !validPathKind(parentDir, "dir", { requireExist })) {
-    return false;
+  if (basename6(parentDir) === ".answer-me-with-html") {
+    if (!validPathKind(parentDir, "dir", { requireExist })) return false;
+    if (!workspaceRoot && !validPathKind(dirname5(parentDir), "dir", { requireExist })) return false;
   }
   return true;
 }
@@ -50974,7 +50974,7 @@ data: ${payload}
     return true;
   };
   const getWatcher = (pagesDir2) => {
-    const key = normalizeForCompare3(pagesDir2);
+    const key = normalizeForCompare(pagesDir2);
     let live = watchers.get(key);
     if (!live) {
       live = liveStreams(resolvedHome, pagesDir2);
@@ -51048,12 +51048,12 @@ data: ${payload}
       return;
     }
     const isWorkspace = Boolean(workspaceRoot) || normalizedId.includes("/");
-    const isDefaultPagesDir = samePath3(resolvedPagesDir, join9(resolvedHome, "pages"));
+    const isDefaultPagesDir = samePath(resolvedPagesDir, join9(resolvedHome, "pages"));
     let tokenScope;
     if (isDefaultPagesDir && !isWorkspace) {
       tokenScope = "pages";
     } else {
-      const dirHash = createHash4("sha256").update(normalizeForCompare3(resolvedPagesDir)).digest("hex").slice(0, 12);
+      const dirHash = createHash4("sha256").update(normalizeForCompare(resolvedPagesDir)).digest("hex").slice(0, 12);
       tokenScope = isWorkspace ? `pages:ws:${dirHash}` : `pages:${dirHash}`;
     }
     const token = pageToken(secret, tokenScope, fileName);
@@ -51889,8 +51889,8 @@ function createBrokerClient({
         sessionId,
         pageId,
         filePath,
-        pagesDir: pageDirOverride ? resolve9(pageDirOverride) : resolvedPagesDir,
-        ...workspaceRoot ? { workspaceRoot: resolve9(workspaceRoot) } : {}
+        pagesDir: typeof pageDirOverride === "string" && pageDirOverride.trim() ? resolve9(pageDirOverride.trim()) : resolvedPagesDir,
+        ...typeof workspaceRoot === "string" && workspaceRoot.trim() ? { workspaceRoot: resolve9(workspaceRoot.trim()) } : {}
       });
       if (!ok) {
         clearTimeout(timer);
@@ -52113,7 +52113,13 @@ function isExplicitPathArg(raw) {
 function resolveReplaceTarget(rawReplace, env, config2, cwd, workspaceRoot) {
   const opts = { workspaceRoot };
   if (isExplicitPathArg(rawReplace)) {
-    return resolveExplicitPage({ page: rawReplace }, env, config2, cwd, opts);
+    const byPage = resolveExplicitPage({ page: rawReplace }, env, config2, cwd, opts);
+    if (!byPage?.error) return byPage;
+    if (normalizePageId(rawReplace)) {
+      const byId2 = resolveExplicitPage({ page_id: rawReplace }, env, config2, cwd, opts);
+      if (!byId2?.error || !rawReplace.endsWith(".html")) return byId2;
+    }
+    return byPage;
   }
   const byId = resolveExplicitPage({ page_id: rawReplace }, env, config2, cwd, opts);
   if (byId && !byId.error) return byId;
@@ -52165,11 +52171,13 @@ function createMcpServer({
   let lastBrokerUrl = null;
   let cachedMcpRoots = null;
   let mcpRootsInFlight = null;
+  let rootsEpoch = 0;
   const brokerUrlByPage = /* @__PURE__ */ new Map();
   const openedRenderIds = /* @__PURE__ */ new Set();
   const suppressedAutoOpenRenderIds = /* @__PURE__ */ new Set();
   const boundSessionByWorkspace = /* @__PURE__ */ new Map();
   server.server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
+    rootsEpoch += 1;
     cachedMcpRoots = null;
     mcpRootsInFlight = null;
   });
@@ -52177,7 +52185,8 @@ function createMcpServer({
     if (!server.server.getClientCapabilities()?.roots) return [];
     if (cachedMcpRoots !== null) return cachedMcpRoots;
     if (mcpRootsInFlight) return mcpRootsInFlight;
-    mcpRootsInFlight = (async () => {
+    const epoch = rootsEpoch;
+    const currentFlight = (async () => {
       let timer = null;
       try {
         const timeoutPromise = new Promise((_, reject) => {
@@ -52189,23 +52198,29 @@ function createMcpServer({
         });
         const res = await Promise.race([reqPromise, timeoutPromise]);
         const roots = Array.isArray(res?.roots) ? res.roots : [];
-        cachedMcpRoots = roots;
+        if (epoch === rootsEpoch) cachedMcpRoots = roots;
         return roots;
       } catch {
-        cachedMcpRoots = [];
+        if (epoch === rootsEpoch) cachedMcpRoots = [];
         return [];
       } finally {
         if (timer) clearTimeout(timer);
-        mcpRootsInFlight = null;
+        if (mcpRootsInFlight === currentFlight) mcpRootsInFlight = null;
       }
     })();
-    return mcpRootsInFlight;
+    mcpRootsInFlight = currentFlight;
+    return currentFlight;
   };
-  const resolveActiveWorkspace = async ({ projectDir, draftPath } = {}) => {
+  const resolveActiveWorkspace = async ({ projectDir, draftPath, notes } = {}) => {
     const hasProjectDir = projectDir !== void 0 && projectDir !== null && String(projectDir).trim() !== "";
     const mcpRoots = hasProjectDir ? void 0 : await getMcpRoots();
-    return resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd, env: activeEnv });
+    const root = resolveWorkspaceRoot({ projectDir, draftPath, mcpRoots, cwd, env: activeEnv });
+    if (hasProjectDir && !root && notes) {
+      notes.push(`! Workspace "${projectDir}" is missing, symlinked, or excluded; using global pages folder.`);
+    }
+    return root;
   };
+  const lookupWorkspaceRoot = (filePath) => nonEmptyOption(filePath) ? Promise.resolve(null) : resolveActiveWorkspace();
   const recordBrokerUrl = (pageId, url2) => {
     if (!url2) return;
     lastBrokerUrl = url2;
@@ -52359,7 +52374,7 @@ function createMcpServer({
       const isUiSupported = uiSupported();
       const clientInfo = currentClientInfo();
       if (args.panel !== void 0) {
-        const workspaceRoot2 = await resolveActiveWorkspace({ projectDir: args.project_dir });
+        const workspaceRoot2 = await resolveActiveWorkspace({ projectDir: args.project_dir, notes });
         let target2;
         if (args.page !== void 0 || args.page_id !== void 0) {
           target2 = resolveExplicitPage(args, activeEnv, config2, cwd, { workspaceRoot: workspaceRoot2 });
@@ -52448,10 +52463,13 @@ function createMcpServer({
             return errorResult(`Cannot read draft_path "${args.draft_path}": ${e.message}`);
           }
         }
+        const hasExplicitProjectDir = args.project_dir !== void 0 && args.project_dir !== null && String(args.project_dir).trim() !== "";
         const workspaceRoot2 = await resolveActiveWorkspace({
           projectDir: args.project_dir,
-          draftPath: resolvedDraftPath
+          draftPath: resolvedDraftPath,
+          notes
         });
+        const explicitWorkspaceRoot = hasExplicitProjectDir ? workspaceRoot2 : null;
         const storageMode = resolveStorageMode(activeEnv, config2);
         let replaced = null;
         if (args.replace !== void 0) {
@@ -52460,7 +52478,7 @@ function createMcpServer({
           replaced = found.filePath;
         }
         const replacedWs = replaced ? workspaceRootFromPagePath(replaced, activeEnv) : null;
-        const effectiveCodeDir = workspaceRoot2 ?? replacedWs?.workspaceRoot ?? cwd;
+        const effectiveCodeDir = explicitWorkspaceRoot ?? replacedWs?.workspaceRoot ?? workspaceRoot2 ?? cwd;
         const baseDir = resolvedDraftPath ? dirname6(resolvedDraftPath) : effectiveCodeDir;
         await loadMath(src);
         const { theme, mode, style } = config2.values;
@@ -52516,11 +52534,11 @@ function createMcpServer({
           if (!cap.val) return errorResult(cap.err.join("\n") || "Failed to write HTML page.");
           saved = cap.val;
         } else if (storageMode === "workspace" && workspaceRoot2) {
-          const wsKey = normalizeForCompare3(workspaceRoot2);
+          const wsKey = normalizeForCompare(workspaceRoot2);
           const wsCap = captureCli(({ fail }) => workspaceOutputPath(workspaceRoot2, {
             title: nameSource(result.meta),
-            file: args.file ?? result.meta.file,
-            session: args.session ?? result.meta.session,
+            file: nonEmptyOption(args.file) ?? nonEmptyOption(result.meta.file),
+            session: nonEmptyOption(args.session) ?? nonEmptyOption(result.meta.session),
             boundSessionDir: boundSessionByWorkspace.get(wsKey),
             env: activeEnv,
             fail
@@ -52551,18 +52569,20 @@ function createMcpServer({
           saved = globalRes.saved;
         }
         const savedPath = saved.file;
-        if (!replacedWs && replaced && !samePath3(replaced, savedPath)) {
+        if (!replacedWs && replaced && !samePath(replaced, savedPath)) {
           captureCli(({ fail }) => removeEarlier(replaced, { fail }));
         }
         const savedWs = workspaceRootFromPagePath(savedPath, activeEnv);
         if (savedWs) {
-          boundSessionByWorkspace.set(normalizeForCompare3(savedWs.workspaceRoot), dirname6(savedPath));
+          if (!replacedWs) {
+            boundSessionByWorkspace.set(normalizeForCompare(savedWs.workspaceRoot), dirname6(savedPath));
+          }
           registerWorkspace(savedWs.workspaceRoot, activeEnv);
         }
         const wsMeta2 = workspaceMetaForFile(savedPath, activeEnv);
         const pageId = pageIdFromFile(savedPath, activeEnv) ?? pageIdFromFile(savedPath);
         const { state: state2 } = await loadAndRefreshMcpState(pageId, savedPath, activeEnv, {
-          refreshVersion: Boolean(replacedWs || replaced && samePath3(replaced, savedPath))
+          refreshVersion: Boolean(replacedWs || replaced && samePath(replaced, savedPath))
         });
         const title2 = readPageTitle(result.html) || result.meta.title || draftTitle(src) || pageId;
         if (saved.notice) notes.push(saved.notice);
@@ -52594,7 +52614,7 @@ function createMcpServer({
           warnings: notes
         });
       }
-      const workspaceRoot = await resolveActiveWorkspace({ projectDir: args.project_dir });
+      const workspaceRoot = await resolveActiveWorkspace({ projectDir: args.project_dir, notes });
       let target = null;
       if (args.page !== void 0 || args.page_id !== void 0) {
         target = resolveExplicitPage(args, activeEnv, config2, cwd, { workspaceRoot });
@@ -52812,7 +52832,7 @@ function createMcpServer({
       const themes2 = loadThemes(amHome(activeEnv));
       const config2 = loadConfig({ fail: () => {
       }, env: activeEnv, themes: themes2 });
-      const workspaceRoot = await resolveActiveWorkspace();
+      const workspaceRoot = await lookupWorkspaceRoot(filePath);
       const found = findPageById(pageId, activeEnv, config2, { workspaceRoot, filePath });
       if (!found) return errorResult(`Unknown or invalid pageId "${pageId}".`);
       let html;
@@ -52862,7 +52882,7 @@ function createMcpServer({
       const themes2 = loadThemes(amHome(activeEnv));
       const config2 = loadConfig({ fail: () => {
       }, env: activeEnv, themes: themes2 });
-      const workspaceRoot = await resolveActiveWorkspace();
+      const workspaceRoot = await lookupWorkspaceRoot(filePath);
       const found = findPageById(pageId, activeEnv, config2, { workspaceRoot, filePath });
       if (!found) return errorResult(`Unknown or invalid pageId "${pageId}".`);
       const wsInfo = workspaceRootFromPagePath(found.filePath, activeEnv);
@@ -52894,7 +52914,7 @@ function createMcpServer({
       const themes2 = loadThemes(amHome(activeEnv));
       const config2 = loadConfig({ fail: () => {
       }, env: activeEnv, themes: themes2 });
-      const workspaceRoot = await resolveActiveWorkspace();
+      const workspaceRoot = await lookupWorkspaceRoot(filePath);
       const found = findPageById(pageId, activeEnv, config2, { workspaceRoot, filePath });
       if (!found) return errorResult(`Unknown or invalid pageId "${pageId}".`);
       const wsInfo = workspaceRootFromPagePath(found.filePath, activeEnv);

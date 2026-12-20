@@ -1,7 +1,7 @@
 // am CLI: render / patch / video / export / lint / theme / list / help. main() takes injected streams and environment variables, for testing.
 
 import { parseArgs } from 'node:util';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, statSync, lstatSync } from 'node:fs';
 import { VERSION } from './assets.js';
 import { join, resolve, dirname, basename, extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -26,7 +26,7 @@ import { runUpdateCheck, pageUpdate } from './update.js';
 import { amHome, pagesDir, readConfig, setConfig, resetConfig, configChoices, CONFIG_KEYS, ConfigError, resolveStorageMode } from './config.js';
 import { ensureHome, tempHome, checkedTempHome } from './home.js';
 import { resolveWorkspaceRoot, registerWorkspace, workspaceRootFromPagePath } from './workspaces.js';
-import { findPageById } from './mcp-state.js';
+import { findPageById, normalizePageId } from './mcp-state.js';
 import { hasCommand, isDenied } from './sys.js';
 import { loadMath } from './math-load.js';
 import { replacePanel, PatchError } from './patch.js';
@@ -42,6 +42,7 @@ import {
   count,
   themeWarnings,
   loadConfig,
+  nonEmptyOption,
   nameSource,
   draftName,
   slug,
@@ -380,12 +381,40 @@ function isExplicitPathArg(raw) {
 }
 
 function resolveCliReplace(rawReplace, ctx, pages, config, workspaceRoot) {
+  const checkedPath = (candidate) => {
+    const resolved = pagePath(candidate, ctx, pages, { workspaceRoot });
+    if (!resolved) return false;
+    if (workspaceRootFromPagePath(resolved, ctx.env)) {
+      let st;
+      try {
+        st = lstatSync(resolved, { throwIfNoEntry: false });
+      } catch {
+        return false;
+      }
+      if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+    }
+    return resolved;
+  };
+
   if (isExplicitPathArg(rawReplace) || (rawReplace.endsWith('.html') && !rawReplace.includes('/'))) {
-    return pagePath(rawReplace, ctx, pages, { workspaceRoot });
+    const byPath = checkedPath(rawReplace);
+    if (byPath) return byPath;
+    if (normalizePageId(rawReplace)) {
+      const found = findPageById(rawReplace, ctx.env, config, { workspaceRoot });
+      if (found) return found.filePath;
+    }
+    return false;
   }
   const found = findPageById(rawReplace, ctx.env, config, { workspaceRoot });
   if (found) return found.filePath;
-  return pagePath(rawReplace, ctx, pages, { workspaceRoot });
+  return checkedPath(rawReplace);
+}
+
+function resolveCliWorkspaceOption(rawWorkspace, cwd, env, fail, fallbackReason) {
+  const rawWs = String(rawWorkspace).trim();
+  const root = rawWs ? resolveWorkspaceRoot({ projectDir: rawWs, cwd, env }) : null;
+  if (!root) fail(`! Workspace "${rawWorkspace}" is missing, symlinked, or excluded; ${fallbackReason}`);
+  return root;
 }
 
 async function cmdRender(src, opts, ctx, baseDir, from) {
@@ -394,23 +423,20 @@ async function cmdRender(src, opts, ctx, baseDir, from) {
   const config = loadConfig(ctx);
   const pages = pagesDir(ctx.env, config);
   const storageMode = resolveStorageMode(ctx.env, config);
-  let workspaceRoot = null;
-  if (opts.workspace !== undefined) {
-    const rawWs = String(opts.workspace).trim();
-    workspaceRoot = rawWs ? resolveWorkspaceRoot({ projectDir: rawWs, cwd, env: ctx.env }) : null;
-    if (!workspaceRoot) {
-      fail(`! Workspace "${opts.workspace}" is missing, symlinked, or excluded; using global pages folder`);
-    }
-  } else {
-    workspaceRoot = resolveWorkspaceRoot({ draftPath: from?.file, cwd, env: ctx.env });
-  }
+  const hasExplicitWorkspace = opts.workspace !== undefined;
+  const explicitWorkspaceRoot = hasExplicitWorkspace
+    ? resolveCliWorkspaceOption(opts.workspace, cwd, ctx.env, fail, 'using global pages folder')
+    : null;
+  const workspaceRoot = hasExplicitWorkspace
+    ? explicitWorkspaceRoot
+    : resolveWorkspaceRoot({ draftPath: from?.file, cwd, env: ctx.env });
   const replaced = opts.replace === undefined ? null : resolveCliReplace(opts.replace, ctx, pages, config, workspaceRoot);
   if (replaced === false) {
     fail(`✗ --replace takes a page that am render wrote (a .html file in ${pages}, ${join(tempHome(), 'pages')}, or a workspace <session>/<stem>)`);
     return 2;
   }
   const replacedWs = replaced ? workspaceRootFromPagePath(replaced, ctx.env) : null;
-  const effectiveCodeDir = workspaceRoot ?? replacedWs?.workspaceRoot ?? cwd;
+  const effectiveCodeDir = explicitWorkspaceRoot ?? replacedWs?.workspaceRoot ?? workspaceRoot ?? cwd;
   const { theme, mode, style } = config.values;
   await loadMath(src);
   let result;
@@ -430,8 +456,8 @@ async function cmdRender(src, opts, ctx, baseDir, from) {
   } else if (storageMode === 'workspace' && workspaceRoot) {
     const wsOut = workspaceOutputPath(workspaceRoot, {
       title: nameSource(result.meta),
-      file: opts.file ?? result.meta.file,
-      session: opts.session ?? result.meta.session,
+      file: nonEmptyOption(opts.file) ?? nonEmptyOption(result.meta.file),
+      session: nonEmptyOption(opts.session) ?? nonEmptyOption(result.meta.session),
       env: ctx.env,
       fail,
       date: ctx.io.now ? new Date(ctx.io.now()) : undefined,
@@ -681,8 +707,8 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
   const config = loadConfig(ctx);
   const pages = pagesDir(ctx.env, config);
   const fileWs = workspaceRootFromPagePath(file, ctx.env);
-  const explicitWs = opts.workspace !== undefined && String(opts.workspace).trim()
-    ? resolveWorkspaceRoot({ projectDir: opts.workspace, cwd, env: ctx.env })
+  const explicitWs = opts.workspace !== undefined
+    ? resolveCliWorkspaceOption(opts.workspace, cwd, ctx.env, fail, 'ignoring --workspace')
     : null;
   const patchCodeDir = fileWs?.workspaceRoot ?? explicitWs ?? cwd;
   const { theme, mode, style } = config.values;

@@ -9,6 +9,7 @@ import {
   existsSync,
   statSync,
   symlinkSync,
+  chmodSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, parse } from 'node:path';
@@ -421,4 +422,110 @@ test('workspaceRootFromPagePath: rejects symlinked session directory and symlink
     null,
   );
   assert.equal(resolveWorkspaceRoot({ projectDir: linkToRepo, cwd: tmp, env }), null);
+});
+
+test('resolveWorkspaceRoot: handles { uri } mcpRoots objects and null/empty cwd gracefully', () => {
+  const repoA = join(tmp, 'uri-repo-a');
+  const repoB = join(tmp, 'uri-repo-b');
+  mkdirSync(join(repoA, '.git'), { recursive: true });
+  mkdirSync(join(repoB, '.git'), { recursive: true });
+  const subB = join(repoB, 'packages', 'core');
+  mkdirSync(subB, { recursive: true });
+
+  // { uri } objects (preferred enclosing cwd over earlier unrelated root, invalid URIs skipped)
+  assert.equal(
+    resolveWorkspaceRoot({
+      mcpRoots: [
+        { uri: 'https://example.com/ignored' },
+        { uri: 'file://not%ZZvalid' },
+        { uri: '   ' },
+        { uri: 123 },
+        { uri: pathToFileURL(repoA).href, name: 'repo-a' },
+        { uri: pathToFileURL(repoB).href, name: 'repo-b' },
+      ],
+      cwd: subB,
+      env,
+    }),
+    resolve(repoB),
+  );
+
+  // Plain directory path in { uri } works as well
+  assert.equal(
+    resolveWorkspaceRoot({
+      mcpRoots: [{ uri: repoA }],
+      cwd: null,
+      env,
+    }),
+    resolve(repoA),
+  );
+
+  // cwd: null / "" never throws
+  assert.equal(resolveWorkspaceRoot({ cwd: null, env }), null);
+  assert.equal(resolveWorkspaceRoot({ cwd: '', env }), null);
+  assert.equal(resolveWorkspaceRoot({ projectDir: repoA, cwd: null, env }), resolve(repoA));
+});
+
+test('readWorkspaceIndex: tolerates malformed workspaces.json, non-array payloads, and invalid/excluded entries', () => {
+  const repo = join(tmp, 'resilient-repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  ensureWorkspacePagesDir(repo, env);
+  mkdirSync(env.AM_HOME, { recursive: true });
+
+  // Corrupt JSON
+  writeFileSync(workspaceIndexPath(env), '{not valid json');
+  assert.deepEqual(readWorkspaceIndex(env), []);
+
+  // Non-array workspaces payload
+  writeFileSync(workspaceIndexPath(env), JSON.stringify({ version: 1, workspaces: 'bad' }));
+  assert.deepEqual(readWorkspaceIndex(env), []);
+
+  // Mixed invalid, missing, excluded, and valid entries
+  writeFileSync(workspaceIndexPath(env), JSON.stringify({
+    version: 1,
+    workspaces: [
+      null,
+      { root: 123 },
+      { root: '   ' },
+      { root: join(tmp, 'does-not-exist') },
+      { root: homedir() },
+      { root: repo, lastUsedAt: 42 },
+    ],
+  }));
+  const list = readWorkspaceIndex(env);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].root, resolve(repo));
+  assert.equal(list[0].lastUsedAt, 42);
+});
+
+test('ensureWorkspacePagesDir & readWorkspaceIndex: handle EACCES cleanly on POSIX', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'chmod does not deny access here' : false,
+}, () => {
+  const lockedParent = join(tmp, 'locked-parent');
+  const repo = join(lockedParent, 'repo');
+  const validRepo = join(tmp, 'valid-repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(validRepo, '.git'), { recursive: true });
+  ensureWorkspacePagesDir(validRepo, env);
+  registerWorkspace(validRepo, env);
+
+  mkdirSync(env.AM_HOME, { recursive: true });
+  writeFileSync(workspaceIndexPath(env), JSON.stringify({
+    version: 1,
+    workspaces: [
+      { root: repo, lastUsedAt: Date.now() + 1000 },
+      { root: validRepo, lastUsedAt: Date.now() },
+    ],
+  }));
+
+  chmodSync(lockedParent, 0o000);
+  try {
+    const res = ensureWorkspacePagesDir(repo, env);
+    assert.equal(res.ok, false);
+    assert.equal(res.denied, true);
+
+    const indexed = readWorkspaceIndex(env);
+    assert.deepEqual(indexed.map((e) => e.root), [resolve(validRepo)]);
+  } finally {
+    chmodSync(lockedParent, 0o700);
+  }
 });
