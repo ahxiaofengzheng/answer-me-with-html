@@ -519,3 +519,27 @@ test('clean: drafts older than the limit go the same way as pages; --all removes
   assert.deepEqual(clean(home, { all: true, now: NOW }), { files: 1, bytes: 10 });
   assert.ok(!existsSync(fresh));
 });
+
+test('usage / clean: workspace .answer-me-with-html session files aged > 30 days are uncounted and untouched', () => {
+  const repo = join(home, '..', 'hk-workspace-repo');
+  mkdirSync(repo, { recursive: true });
+  try {
+    const wsPage = join(repo, '.answer-me-with-html', '2026-01-01-topic', '01-keep.html');
+    mkdirSync(dirname(wsPage), { recursive: true });
+    writeFileSync(wsPage, '<html>keep me</html>');
+    const oldSec = (NOW - 45 * DAY) / 1000;
+    utimesSync(wsPage, oldSec, oldSec);
+
+    const pages = join(home, 'pages');
+    file('pages/global-old.html', 12, 40);
+
+    const u = usage(home, pages);
+    assert.deepEqual(u.pages, { count: 1, bytes: 12 });
+
+    const r = clean(home, { all: true, now: NOW, pages });
+    assert.deepEqual(r, { files: 1, bytes: 12 });
+    assert.ok(existsSync(wsPage), 'workspace session HTML must never be deleted by global clean');
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});

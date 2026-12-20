@@ -1,5 +1,5 @@
 // Shared page configuration, error formatting, path resolution, atomic writes, and panel patching used by CLI and MCP.
-import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, statSync, chmodSync, openSync, closeSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, statSync, lstatSync, readdirSync, chmodSync, openSync, closeSync } from 'node:fs';
 import { join, resolve, relative, isAbsolute, dirname, basename, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { parseDoc, ParseError, DraftErrors, frontmatterValue } from './parse.js';
@@ -7,6 +7,7 @@ import { renderDoc, RenderError, LintError } from './render.js';
 import { formatWarning } from './lint/ste.js';
 import { amHome, readConfig } from './config.js';
 import { ensureHome, tempHome, checkedTempHome, UnsafeTempHome } from './home.js';
+import { ensureWorkspacePagesDir, workspaceRootFromPagePath } from './workspaces.js';
 import { renameOver, isDenied } from './sys.js';
 import { loadMath } from './math-load.js';
 import { replacePanel, PatchError } from './patch.js';
@@ -44,6 +45,9 @@ export function draftName(src) {
   return nameSource({ file: frontmatterValue(src, 'file'), title: draftTitle(src) });
 }
 
+const normalizeForCompare = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+const samePath = (a, b) => normalizeForCompare(a) === normalizeForCompare(b);
+
 export function slug(title) {
   const s = String(title || '').replace(/[^A-Za-z0-9]+/g, '-').toLowerCase().replace(/^-+|-+$/g, '');
   if (!s) return 'page';
@@ -51,6 +55,27 @@ export function slug(title) {
   const cut = s.slice(0, 24);
   const at = cut.lastIndexOf('-');
   return at > 0 ? cut.slice(0, at) : cut;
+}
+
+/** Extract a lowercase ASCII [a-z0-9-]+ slug truncated at a word boundary, falling back when empty. */
+export function englishSlug(raw, maxLen = 40, fallback = 'page') {
+  if (typeof raw !== 'string') return fallback;
+  const s = raw.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!s) return fallback;
+  if (maxLen <= 0) return fallback;
+  if (s.length <= maxLen) return s;
+  if (s[maxLen] === '-') return s.slice(0, maxLen).replace(/-+$/, '') || fallback;
+  const cut = s.slice(0, maxLen);
+  if (cut.endsWith('-')) return cut.replace(/-+$/, '') || fallback;
+  const at = cut.lastIndexOf('-');
+  return (at > 0 ? cut.slice(0, at) : cut) || fallback;
+}
+
+/** Format a Date as local YYYY-MM-DD for workspace session folder names. */
+export function sessionDateStamp(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
 export function stamp(d) {
@@ -61,8 +86,118 @@ export function stamp(d) {
 export function unusedPagePath(file) {
   for (let n = 1; ; n++) {
     const candidate = n === 1 ? file : file.replace(/\.html$/, `-${n}.html`);
-    if (!existsSync(candidate)) return candidate;
+    if (!existsSync(candidate) && !lstatSync(candidate, { throwIfNoEntry: false })) return candidate;
   }
+}
+
+function hasRegularHtmlFiles(dir) {
+  const dirStat = lstatSync(dir, { throwIfNoEntry: false });
+  if (!dirStat) return false;
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return true;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  return entries.some((e) => {
+    if (!e.name.endsWith('.html')) return false;
+    const st = lstatSync(join(dir, e.name), { throwIfNoEntry: false });
+    return Boolean(st && !st.isSymbolicLink() && st.isFile());
+  });
+}
+
+/** Pick baseDir or baseDir-2, -3... when baseDir already holds regular .html files or cannot host a real directory. */
+export function unusedDirPath(baseDir) {
+  for (let n = 1; ; n++) {
+    const candidate = n === 1 ? baseDir : `${baseDir}-${n}`;
+    if (!hasRegularHtmlFiles(candidate)) return candidate;
+  }
+}
+
+/** Resolve the dated English session directory inside workspacePagesRoot, reusing valid bindings or disambiguating fallback names. */
+export function resolveSessionDir(workspacePagesRoot, { session, topic, boundSessionDir, date } = {}) {
+  const wsRoot = resolve(workspacePagesRoot);
+  const cleanedSession = typeof session === 'string' ? session.replace(/[/\\]+/g, ' ').trim() : '';
+  if (cleanedSession) {
+    const dated = cleanedSession.match(/^(\d{4}-\d{2}-\d{2})-(.+)$/);
+    const sessionName = dated
+      ? `${dated[1]}-${englishSlug(dated[2], 40, 'session')}`
+      : `${sessionDateStamp(date)}-${englishSlug(cleanedSession, 40, 'session')}`;
+    return { sessionDir: join(wsRoot, sessionName), sessionName };
+  }
+
+  if (typeof boundSessionDir === 'string' && boundSessionDir.trim() !== '') {
+    const resolvedBound = resolve(boundSessionDir);
+    const info = lstatSync(resolvedBound, { throwIfNoEntry: false });
+    if (samePath(dirname(resolvedBound), wsRoot) && basename(resolvedBound) && (!info || (!info.isSymbolicLink() && info.isDirectory()))) {
+      return { sessionDir: resolvedBound, sessionName: basename(resolvedBound) };
+    }
+  }
+
+  const rawTopic = typeof topic === 'string' ? topic.replace(/[/\\]+/g, ' ').trim() : '';
+  const topicSlug = englishSlug(rawTopic, 40, '');
+  const stampPrefix = sessionDateStamp(date);
+  if (!topicSlug) {
+    const sessionDir = unusedDirPath(join(wsRoot, `${stampPrefix}-session`));
+    return { sessionDir, sessionName: basename(sessionDir) };
+  }
+  const sessionName = `${stampPrefix}-${topicSlug}`;
+  return { sessionDir: join(wsRoot, sessionName), sessionName };
+}
+
+/** Return the next 1-based sequence number for <NN>-*.html files directly inside sessionDir, skipping symlinks. */
+export function nextSequenceNumber(sessionDir) {
+  const dirStat = lstatSync(sessionDir, { throwIfNoEntry: false });
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return 1;
+  let entries;
+  try {
+    entries = readdirSync(sessionDir, { withFileTypes: true });
+  } catch {
+    return 1;
+  }
+  let max = 0;
+  for (const entry of entries) {
+    if (!entry.name.endsWith('.html')) continue;
+    const st = lstatSync(join(sessionDir, entry.name), { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    const m = entry.name.match(/^(\d{2,})-/);
+    if (!m) continue;
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return max + 1;
+}
+
+/** Resolve and prepare the next sequential workspace HTML path, initializing <workspaceRoot>/.answer-me-with-html/.gitignore. */
+export function workspaceOutputPath(workspaceRoot, { title, file, session, boundSessionDir, env = process.env, fail, date } = {}) {
+  const ensured = ensureWorkspacePagesDir(workspaceRoot, env);
+  if (!ensured.ok) {
+    fail?.(`✗ Cannot prepare workspace pages directory: ${ensured.error}`);
+    return null;
+  }
+  const topicCandidate = englishSlug(title, 40, '') ? title : file;
+  const { sessionDir } = resolveSessionDir(ensured.workspacePagesRoot, {
+    session,
+    topic: topicCandidate,
+    boundSessionDir,
+    date,
+  });
+  try {
+    mkdirSync(sessionDir, { recursive: true });
+    const dirStat = lstatSync(sessionDir, { throwIfNoEntry: false });
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      fail?.(`✗ Session folder is not a real directory: ${sessionDir}`);
+      return null;
+    }
+  } catch (e) {
+    fail?.(`✗ Cannot create session folder ${sessionDir}: ${e.message}`);
+    return null;
+  }
+  const seq = String(nextSequenceNumber(sessionDir)).padStart(2, '0');
+  const fileSlug = englishSlug(nameSource({ file, title }), 40, 'page');
+  const filePath = unusedPagePath(join(sessionDir, `${seq}-${fileSlug}.html`));
+  return { filePath, sessionDir, workspacePagesRoot: ensured.workspacePagesRoot };
 }
 
 export function outputPath(dir, title, opts, { env, io, fail }, folder = join(amHome(env), dir)) {
@@ -163,10 +298,34 @@ export function removeEarlier(file, { fail }) {
   }
 }
 
-export function pagePath(arg, { env, io }, pages = join(amHome(env), 'pages')) {
-  const path = resolve(io.cwd ?? process.cwd(), arg);
-  const folders = [resolve(pages), resolve(tempHome(), 'pages')];
-  return folders.includes(dirname(path)) && basename(path).endsWith('.html') ? path : false;
+/** Resolve a managed global or 2-level workspace .html page path, rejecting symlinks and out-of-scope paths. */
+export function pagePath(arg, ctx, pages = join(amHome(ctx?.env), 'pages'), { workspaceRoot, allowWorkspace = true } = {}) {
+  if (typeof arg !== 'string' || !arg.trim()) return false;
+  const { env, io } = ctx ?? {};
+  const path = resolve(io?.cwd ?? process.cwd(), arg);
+  const name = basename(path);
+  if (!name.endsWith('.html') || name === '.html') return false;
+
+  const folders = [resolve(pages), resolve(tempHome(env), 'pages')];
+  const parent = dirname(path);
+  if (folders.some((f) => samePath(f, parent))) {
+    const dirStat = lstatSync(parent, { throwIfNoEntry: false });
+    if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) return false;
+    const fileStat = lstatSync(path, { throwIfNoEntry: false });
+    if (fileStat && (fileStat.isSymbolicLink() || !fileStat.isFile())) return false;
+    return path;
+  }
+
+  if (!allowWorkspace) return false;
+  const ws = workspaceRootFromPagePath(path, env);
+  if (!ws) return false;
+  if (workspaceRoot && typeof workspaceRoot === 'string') {
+    const rootStat = lstatSync(resolve(workspaceRoot), { throwIfNoEntry: false });
+    if (samePath(ws.workspaceRoot, workspaceRoot) && rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+      return false;
+    }
+  }
+  return path;
 }
 
 export const hasRetryWarnings = (result) => result.warnings.length > 0 || (result.stats.codeWarnings ?? []).length > 0 || (result.stats.refWarnings ?? []).length > 0 || (result.stats.mathWarnings ?? []).length > 0;
@@ -268,7 +427,7 @@ export function reportError(e, fail) {
 export const isDraftError = (e) => e instanceof DraftErrors || e instanceof RenderError || e instanceof LintError || (e instanceof ParseError && e.line > 0);
 
 // Replace one ## panel in an existing non-video HTML document and re-render with preserved settings/media.
-export async function patchHtmlPage({ html, panel, content, overrides = {}, themes, config, cwd, update }) {
+export async function patchHtmlPage({ html, panel, content, overrides = {}, themes, config, cwd, codeDir, update }) {
   const page = readPage(html);
   if (page.source == null) return { error: 'The page has no #am-source, so the source draft cannot be recovered', code: 1 };
   if (page.video) return { error: 'Video pages cannot be patched over MCP; use am patch in the terminal', code: 2 };
@@ -295,7 +454,7 @@ export async function patchHtmlPage({ html, panel, content, overrides = {}, them
     themes,
     previousLanguage: page.lang,
     baseDir: cwd,
-    codeDir: cwd,
+    codeDir: codeDir ?? cwd,
     knownImages: readEmbeddedImages(html),
     knownCode: readEmbeddedCode(html),
     update,
