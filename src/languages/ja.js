@@ -41,6 +41,7 @@ export default {
       typed: '「>」で始まる行は読者が入力した文字です。',
       raw: 'コピーされるテキストを表示', preview: 'プレビュー',
       send: '送信', sendAll: 'まとめて送信', sending: '送信中…', sent: '送信済み ✓', allSent: 'すべて送信済み ✓', sendFailed: '送信失敗',
+      sentQueued: '保留中（待機外）', allQueued: '保留中 — チャットで Agent に確認を依頼してください',
       sendTo: '送信先', targetOffline: '送信先セッションはオフラインです', noTargets: '有効なセッションがありません',
       doneReading: '確認完了', doneSent: '完了 ✓',
       hintMcp: 'エージェントとの会話に直接送信するか、Markdown をコピーできます。',

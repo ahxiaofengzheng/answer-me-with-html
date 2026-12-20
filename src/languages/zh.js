@@ -35,6 +35,7 @@ export default {
       typed: '以 ">" 开头的行是读者输入的文字。',
       raw: '查看将复制的文本', preview: '预览',
       send: '发送', sendAll: '统一发送', sending: '发送中…', sent: '已发送 ✓', allSent: '已全部发送 ✓', sendFailed: '发送失败',
+      sentQueued: '已暂存 (会话未在等待)', allQueued: '已暂存 — 请在对话通知 Agent 读取',
       sendTo: '发送至', targetOffline: '目标会话已离线', noTargets: '无可用会话',
       doneReading: '完成阅读', doneSent: '已完成 ✓',
       hintMcp: '直接发送到当前 Agent 对话，或复制 Markdown 文本。',

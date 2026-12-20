@@ -33,6 +33,7 @@ export default {
       typed: 'Lines that start with ">" are text the reader typed.',
       raw: 'Show the text that gets copied', preview: 'Preview',
       send: 'Send', sendAll: 'Send all', sending: 'Sending…', sent: 'Sent ✓', allSent: 'All sent ✓', sendFailed: 'Send failed',
+      sentQueued: 'Queued (agent idle)', allQueued: 'Queued — prompt agent to read',
       sendTo: 'Send to', targetOffline: 'Target session offline', noTargets: 'No active sessions',
       doneReading: 'Done', doneSent: 'Done ✓',
       hintMcp: 'Send directly to the agent conversation, or copy as Markdown.',

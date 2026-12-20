@@ -41,6 +41,7 @@ if (replyBtn) {
   const saved = sync.load() || {};
   let sent = normalizeSent(mcp?.restored?.sent ?? sync.serve?.restored?.sent ?? saved.sent);
   let sendingAll = false;
+  let batchQueued = false;
   let batchError = '';
   let batchFailTimer = null;
   let sendingDone = false;
@@ -193,6 +194,7 @@ if (replyBtn) {
     const answer = (e) => {
       if (e?.target?.closest?.('.am-ask-preview')) return;
       touched.add(ask);
+      batchQueued = false;
       if (doneMarked) resetDone();
       save();
       refreshBar();
@@ -249,6 +251,7 @@ if (replyBtn) {
     btn.setAttribute('aria-expanded', 'false');
     const wrap = Object.assign(document.createElement('div'), { className: 'am-comment', hidden: true });
     let sendingOne = false;
+    let panelQueued = false;
     let panelError = '';
     let failTimer = null;
     const actions = Object.assign(document.createElement('div'), { className: 'am-comment-actions', hidden: !canSend });
@@ -268,17 +271,20 @@ if (replyBtn) {
     const box = editor.element;
     wrap.append(box, actions);
 
-    const syncPanel = () => {
+    const syncPanel = (queuedPanelIds) => {
+      if (queuedPanelIds?.has?.(id)) panelQueued = true;
       const hasText = Boolean(box.value.trim());
       const isSent = hasText && box.value === (sent.comments[id] ?? '');
       sendOne.disabled = sendingOne || !hasText || isSent;
-      status.textContent = panelError || (isSent ? ui.sent : '');
-      status.classList.toggle('is-sent', !panelError && isSent);
+      status.textContent = panelError || (isSent ? (panelQueued ? ui.sentQueued : ui.sent) : '');
+      status.classList.toggle('is-sent', !panelError && isSent && !panelQueued);
+      status.classList.toggle('is-queued', !panelError && isSent && panelQueued);
       status.classList.toggle('is-error', Boolean(panelError));
     };
     const clearPanelError = () => {
       clearTimeout(failTimer);
       panelError = '';
+      panelQueued = false;
       if (!sendingOne) sendOne.textContent = ui.send;
       syncPanel();
     };
@@ -295,6 +301,8 @@ if (replyBtn) {
     });
     box.addEventListener('input', () => {
       if (!box.value.trim() && sent.comments[id]) delete sent.comments[id];
+      if (box.value !== (sent.comments[id] ?? '')) panelQueued = false;
+      batchQueued = false;
       if (panelError) {
         clearTimeout(failTimer);
         panelError = '';
@@ -315,11 +323,13 @@ if (replyBtn) {
       syncPanel();
       try {
         const msg = formatReply({ decisions: [], comments: [{ panel: id, title: panelOf(box).title, text: box.value }], remarks: [] });
-        await deliverReply({ kind: 'panel', markdown: msg, panelId: id });
+        const delivery = await deliverReply({ kind: 'panel', markdown: msg, panelId: id });
+        panelQueued = delivery?.status === 'queued';
         sent = markSentState(sent, { comments: [{ panel: id, text: box.value }] });
         save({ immediate: true });
         sendOne.textContent = ui.send;
       } catch (err) {
+        panelQueued = false;
         const errText = isOfflineError(err) ? ui.targetOffline : ui.sendFailed;
         panelError = errText;
         sendOne.textContent = errText;
@@ -654,6 +664,7 @@ if (replyBtn) {
   resetBatchError = () => {
     clearTimeout(batchFailTimer);
     batchFailTimer = null;
+    batchQueued = false;
     batchError = '';
     if (!sendingAll) {
       barSend.textContent = ui.sendAll;
@@ -735,14 +746,17 @@ if (replyBtn) {
     barSend.disabled = true;
     sendAll.disabled = true;
     try {
-      await deliverReply({ kind: 'batch', markdown: msg });
+      const delivery = await deliverReply({ kind: 'batch', markdown: msg });
+      batchQueued = delivery?.status === 'queued';
+      const queuedIds = batchQueued ? new Set(pending.comments.map((c) => c.panel)) : null;
       sent = markSentState(sent, pending);
       save({ immediate: true });
-      for (const fn of panelSyncs) fn();
+      for (const fn of panelSyncs) fn(queuedIds);
       if (sheet.open) sheet.close ? sheet.close() : sheet.removeAttribute('open');
       barSend.textContent = ui.sendAll;
       sendAll.textContent = ui.sendAll;
     } catch (err) {
+      batchQueued = false;
       const errText = isOfflineError(err) ? ui.targetOffline : ui.sendFailed;
       batchError = errText;
       btn.textContent = errText;
@@ -800,28 +814,44 @@ if (replyBtn) {
       const parts = Object.entries(counts).filter(([, n]) => n > 0).map(([kind, n]) => ui.count[kind].replace('{n}', n));
       if (pending.hasPending) {
         summary.textContent = batchError || parts.join(' · ');
+        summary.classList.remove('is-queued');
         summary.hidden = false;
         preview.hidden = false;
         barCopy.hidden = false;
         barSend.hidden = false;
         barSend.disabled = sendingAll;
+        if (doneBtn) {
+          doneBtn.hidden = true;
+          doneBtn.disabled = true;
+        }
         bar.hidden = false;
       } else if (pending.hasAny) {
-        summary.textContent = batchError || ui.allSent;
+        summary.textContent = batchError || (batchQueued ? ui.allQueued : ui.allSent);
+        summary.classList.toggle('is-queued', !batchError && batchQueued);
         summary.hidden = false;
         preview.hidden = false;
         barCopy.hidden = false;
         barSend.hidden = true;
+        if (doneBtn) {
+          doneBtn.hidden = false;
+          doneBtn.disabled = sendingDone || doneMarked;
+        }
         bar.hidden = false;
       } else if (brokerDelivery) {
         summary.textContent = batchError;
+        summary.classList.remove('is-queued');
         summary.hidden = !batchError;
         preview.hidden = true;
         barCopy.hidden = true;
         barSend.hidden = true;
+        if (doneBtn) {
+          doneBtn.hidden = false;
+          doneBtn.disabled = sendingDone || doneMarked;
+        }
         bar.hidden = false;
       } else {
         summary.textContent = '';
+        summary.classList.remove('is-queued');
         summary.hidden = false;
         barSend.hidden = true;
         bar.hidden = true;
@@ -842,6 +872,7 @@ if (replyBtn) {
     document.body.classList.toggle('am-has-reply-bar', parts.length > 0);
   };
   document.addEventListener('am-remark-change', () => {
+    batchQueued = false;
     if (doneMarked) resetDone();
     refreshBar();
   });

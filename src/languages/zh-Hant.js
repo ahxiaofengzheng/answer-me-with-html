@@ -40,6 +40,7 @@ export default {
       typed: '以 ">" 開頭的行是讀者輸入的文字。',
       raw: '查看將複製的文字', preview: '預覽',
       send: '傳送', sendAll: '統一傳送', sending: '傳送中…', sent: '已傳送 ✓', allSent: '已全部傳送 ✓', sendFailed: '傳送失敗',
+      sentQueued: '已暫存（會話未在等待）', allQueued: '已暫存 — 請在對話通知 Agent 讀取',
       sendTo: '傳送至', targetOffline: '目標工作階段已離線', noTargets: '無可用工作階段',
       doneReading: '完成閱讀', doneSent: '已完成 ✓',
       hintMcp: '直接傳送到目前 Agent 對話，或複製 Markdown 文字。',

@@ -67,6 +67,7 @@ All supported harnesses share the same `am-mcp.mjs` MCP server (inline `ui/messa
   - On `status: 'received'`: apply the returned `# Re:` feedback (decisions, comments, remarks).
   - On `status: 'done'`: the reader finished without comments; continue normally.
   - On `status: 'timeout'`: tell the user the page stays open in the browser; call `am_wait_reply` again to keep waiting or `am_get_feedback` later.
+  - If the reader mentions leaving feedback after `am_wait_reply` already returned (or while the agent was idle), call `am_get_feedback` to drain queued comments.
 - In always-on mode, pass `open: false` to `am_render` so background summaries do not pop browser tabs or stall turns waiting for feedback.
 - To update one panel after user feedback while preserving saved comments and answers, call `am_render` with `panel` and `content` (and optional `page_id`).
 - Do **not** duplicate `ask` prompts with blocking host choice tools (`AskUserQuestion` / `ask_user_question`) in MCP mode. That fallback applies **only in non-MCP CLI mode** (`am render` when `am_render` is unavailable).

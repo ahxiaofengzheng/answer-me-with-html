@@ -268,6 +268,7 @@ test('reply: every language labels direct send actions, quote controls, MCP hint
     for (const key of [
       'send', 'sendAll', 'sending', 'sent', 'allSent', 'sendFailed', 'hintMcp', 'quote', 'removeQuote',
       'sendTo', 'targetOffline', 'noTargets', 'doneReading', 'doneSent', 'hintBroker',
+      'sentQueued', 'allQueued',
     ]) {
       assert.equal(typeof labels.reply[key], 'string', `${id} reply.${key}`);
       assert.ok(labels.reply[key].trim().length > 0, `${id} reply.${key} non-empty`);
@@ -961,9 +962,11 @@ test('reply runtime: Done/batch error timers stay separated without duplicate su
   assert.equal(doneBtn.textContent, en.ui.reply.doneReading);
   assert.equal(doneBtn.classList.contains('is-error'), false);
 
-  // 2. Batch error timer and Done error timer are completely independent.
+  // 2. Typing hides/disables Done; batch error timer and Done error timer remain independent.
   commentInput.value = 'Draft note';
   await commentInput.dispatch('input');
+  assert.equal(doneBtn.hidden, true);
+  assert.equal(doneBtn.disabled, true);
   fetchQueue.push(() => Promise.resolve({
     ok: false,
     status: 504,
@@ -973,6 +976,12 @@ test('reply runtime: Done/batch error timers stay separated without duplicate su
   await new Promise((r) => setImmediate(r));
   assert.equal(summary.textContent, en.ui.reply.sendFailed);
   assert.equal(barSend.textContent, en.ui.reply.sendFailed);
+
+  // Clearing the unsent comment re-reveals Done while batchFailTimer is still pending.
+  commentInput.value = '';
+  await commentInput.dispatch('input');
+  assert.equal(doneBtn.hidden, false);
+  assert.equal(doneBtn.disabled, false);
 
   fetchQueue.push(() => Promise.resolve({
     ok: false,
@@ -994,6 +1003,22 @@ test('reply runtime: Done/batch error timers stay separated without duplicate su
   assert.equal(runNextTimer(3000), true);
   assert.equal(doneBtn.textContent, en.ui.reply.doneReading);
   assert.equal(doneBtn.classList.contains('is-error'), false);
+
+  // 2b. Queued status when agent is idle reveals distinct non-misleading queued status and restores Done after send.
+  commentInput.value = 'Idle note';
+  await commentInput.dispatch('input');
+  assert.equal(doneBtn.hidden, true);
+  fetchQueue.push(() => Promise.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, status: 'queued' }),
+  }));
+  await barSend.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(summary.textContent, en.ui.reply.allQueued);
+  assert.equal(summary.classList.contains('is-queued'), true);
+  assert.equal(doneBtn.hidden, false);
+  assert.equal(doneBtn.disabled, false);
 
   // 3. Target switch mid-flight during sendingDone resets Done button instead of marking Done ✓.
   let resolveDone;

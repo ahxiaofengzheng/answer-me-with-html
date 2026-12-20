@@ -204,6 +204,7 @@ code, pre, kbd { font-family: var(--font-mono); }
 .am-comment-actions[hidden] { display: none; }
 .am-comment-status { font-size: var(--am-fs-small); color: var(--ink-3); }
 .am-comment-status.is-sent { color: var(--ok); }
+.am-comment-status.is-queued, .am-reply-bar-count.is-queued { color: var(--accent); font-weight: 500; }
 .am-comment-status.is-error, .am-reply-bar-count.is-error { color: var(--err); }
 .am-btn--send-one { font-size: var(--am-fs-small); padding: 4px 10px; }
 .am-btn--send-one:disabled { opacity: .5; cursor: default; }

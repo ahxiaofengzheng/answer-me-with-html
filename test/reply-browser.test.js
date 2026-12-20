@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connect, devtoolsUrl, findChrome } from '../src/video/export.js';
 import { startServer, pageLink, pageToken } from '../src/serve.js';
 import { startBroker } from '../src/mcp-broker.js';
+import { readMcpState } from '../src/mcp-state.js';
 import { getMcpViewerHtml } from '../src/mcp-viewer/asset.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -1192,7 +1193,10 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
         const msg = JSON.parse(line);
         if (msg.type === 'deliver') {
           delivered.push(msg);
-          sendMsg({ type: 'ack', id: msg.id, ok: true, status: msg.kind === 'done' ? 'done' : 'received' });
+          const status = typeof info.ackStatus === 'function'
+            ? info.ackStatus(msg)
+            : (msg.kind === 'done' ? 'woke_waiter' : 'woke_waiter');
+          sendMsg({ type: 'ack', id: msg.id, ok: true, status });
         } else if (msg.id && waiters.has(msg.id)) {
           waiters.get(msg.id)(msg);
           waiters.delete(msg.id);
@@ -1233,11 +1237,19 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
   };
 
   const broker = await startBroker({ home, idleMs: 60000 });
+  let codexAckStatus = null;
   let codex;
   let dsh;
   try {
     codex = await connectClient(broker.ipcPath, {
-      sessionId: 'codex-1', clientName: 'codex', harness: 'codex', label: 'Codex · repo', cwd: home, pid: 201, pagesDir,
+      sessionId: 'codex-1',
+      clientName: 'codex',
+      harness: 'codex',
+      label: 'Codex · repo',
+      cwd: home,
+      pid: 201,
+      pagesDir,
+      ackStatus: () => codexAckStatus ?? 'woke_waiter',
     });
     dsh = await connectClient(broker.ipcPath, {
       sessionId: 'dsh-1', clientName: 'dsh', harness: 'dsh', label: 'DSH · repo', cwd: home, pid: 202, pagesDir,
@@ -1336,8 +1348,11 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
     assert.deepEqual(afterOffline, { value: 'Unsent offline note', btnDisabled: false });
     assert.equal(codex.delivered.length, 2, 'offline delivery must not fall back to codex');
 
-    // Wait briefly for debounced PUT /r/ state save, then reload via Page.reload.
-    await new Promise((r) => setTimeout(r, 600));
+    // Wait for debounced PUT /r/ state save to land in mcp-state, then reload via Page.reload.
+    assert.ok(
+      await waitFor(() => readMcpState('broker-e2e', { ...process.env, AM_HOME: home })?.reply?.comments?.C === 'Unsent offline note', 4000),
+      'debounced PUT /r/ persisted offline draft before reload',
+    );
     const reloaded = cdp.once('Page.loadEventFired');
     await send('Page.reload', {});
     await reloaded;
@@ -1360,7 +1375,14 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
       selected: 'codex-1',
     });
 
-    // Click Done -> codex receives kind: 'done' and button turns Done ✓ (disabled).
+    // Clear unsent offline note -> Done becomes visible again -> click Done -> codex receives kind: 'done'.
+    assert.equal(await evaluate(`document.querySelector('.am-btn--done').hidden`), true, 'Done hides while Panel C has unsent draft');
+    await evaluate(`(() => {
+      const boxC = document.querySelector('#panel-C .am-comment-input');
+      boxC.value = '';
+      boxC.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    assert.equal(await evaluate(`document.querySelector('.am-btn--done').hidden`), false, 'Done reappears once unsent draft is cleared');
     await evaluate(`document.querySelector('.am-btn--done').click()`);
     assert.ok(await waitFor(() => codex.delivered.some((m) => m.kind === 'done')), 'codex received done');
     assert.ok(await waitFor(() => evaluate("document.querySelector('.am-btn--done').textContent === 'Done ✓' && document.querySelector('.am-btn--done').disabled")), 'Done button marked Done ✓ and disabled in DOM');
@@ -1369,6 +1391,23 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
       return { text: btn.textContent, disabled: btn.disabled };
     })()`);
     assert.deepEqual(doneState, { text: 'Done ✓', disabled: true });
+
+    // Writing a follow-up comment after Done hides Done again, stays connected, and shows distinct queued status when agent is idle.
+    codexAckStatus = 'queued';
+    await evaluate(`(() => {
+      const boxC = document.querySelector('#panel-C .am-comment-input');
+      boxC.value = 'Queued follow-up after done';
+      boxC.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#panel-C .am-btn--send-one').click();
+    })()`);
+    assert.ok(await waitFor(() => codex.delivered.some((m) => m.markdown.includes('Queued follow-up after done'))), 'codex received post-done comment');
+    assert.ok(await waitFor(() => evaluate("document.querySelector('#panel-C .am-comment-status').textContent === 'Queued (agent idle)'")), 'panel C displays distinct idle queued status');
+    const queuedState = await evaluate(`({
+      isQueuedClass: document.querySelector('#panel-C .am-comment-status').classList.contains('is-queued'),
+      isSentClass: document.querySelector('#panel-C .am-comment-status').classList.contains('is-sent'),
+      doneHidden: document.querySelector('.am-btn--done').hidden,
+    })`);
+    assert.deepEqual(queuedState, { isQueuedClass: true, isSentClass: false, doneHidden: false });
   } finally {
     await codex?.close();
     await dsh?.close();
