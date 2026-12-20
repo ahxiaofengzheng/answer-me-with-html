@@ -1279,6 +1279,7 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
       document.querySelector('#panel-A .am-btn--send-one').click();
     })()`);
     assert.ok(await waitFor(() => codex.delivered.length === 1), 'codex received panel A comment');
+    assert.ok(await waitFor(() => evaluate("document.querySelector('#panel-A .am-comment-status').textContent === 'Sent ✓'")), 'panel A marked sent in DOM');
     assert.equal(codex.delivered[0].kind, 'panel');
     assert.equal(dsh.delivered.length, 0);
 
@@ -1287,6 +1288,7 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
       document.querySelector('.am-reply-bar .am-btn--reply').click();
     })()`);
     assert.ok(await waitFor(() => codex.delivered.length === 2), 'codex received batch reply');
+    assert.ok(await waitFor(() => evaluate("document.querySelector('.am-reply-bar-count').textContent === 'All sent ✓'")), 'batch marked All sent in DOM');
     assert.equal(codex.delivered[1].kind, 'batch');
     assert.ok(codex.delivered[1].markdown.includes('Memcached'));
     assert.equal(dsh.delivered.length, 0);
@@ -1308,6 +1310,7 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
       document.querySelector('#panel-C .am-btn--send-one').click();
     })()`);
     assert.ok(await waitFor(() => dsh.delivered.length === 1), 'dsh received panel C comment');
+    assert.ok(await waitFor(() => evaluate("document.querySelector('#panel-C .am-comment-status').textContent === 'Sent ✓'")), 'panel C marked sent in DOM');
     assert.ok(dsh.delivered[0].markdown.includes('Note for dsh panel C'));
     assert.equal(codex.delivered.length, 2);
 
@@ -1360,6 +1363,7 @@ test('broker reply: target selector defaults to origin, routes per-harness, hand
     // Click Done -> codex receives kind: 'done' and button turns Done ✓ (disabled).
     await evaluate(`document.querySelector('.am-btn--done').click()`);
     assert.ok(await waitFor(() => codex.delivered.some((m) => m.kind === 'done')), 'codex received done');
+    assert.ok(await waitFor(() => evaluate("document.querySelector('.am-btn--done').textContent === 'Done ✓' && document.querySelector('.am-btn--done').disabled")), 'Done button marked Done ✓ and disabled in DOM');
     const doneState = await evaluate(`(() => {
       const btn = document.querySelector('.am-btn--done');
       return { text: btn.textContent, disabled: btn.disabled };
