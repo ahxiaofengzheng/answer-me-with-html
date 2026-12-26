@@ -169,6 +169,8 @@ test('install: installAntigravity assembles a standalone plugin directory that s
       'skills/answer-me-with-html/SKILL.md',
       'skills/answer-me-with-html/scripts/am.mjs',
       'skills/answer-me-with-html/scripts/am-mcp.mjs',
+      'skills/answer-me-with-html/vendor/diagram-design/GUIDE.md',
+      'skills/answer-me-with-html/vendor/diagram-design/references/visual-type-guide.md',
     ]) {
       assert.ok(existsSync(join(targetDir, rel)), `missing assembled ${rel}`);
     }
@@ -214,6 +216,32 @@ test('install: installAntigravity assembles a standalone plugin directory that s
   } finally {
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test('install: vendored diagram-design contains trimmed core files and no SKILL.md, examples, package.json, or symlinks', () => {
+  const vendorDir = join(ROOT, 'skills/answer-me-with-html/vendor/diagram-design');
+  for (const rel of [
+    'LICENSE',
+    'GUIDE.md',
+    'references/visual-type-guide.md',
+    'assets/template-explore.html',
+    'scripts/mermaid_extract.py',
+  ]) {
+    assert.ok(existsSync(join(vendorDir, rel)), `missing vendored ${rel}`);
+  }
+
+  const guide = readFileSync(join(vendorDir, 'GUIDE.md'), 'utf8');
+  assert.equal(/^---\r?\n/.test(guide), false, 'GUIDE.md must not start with YAML frontmatter');
+
+  const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const full = join(dir, e.name);
+    assert.equal(e.isSymbolicLink(), false, `unexpected symlink: ${full}`);
+    return e.isDirectory() ? walk(full) : [full];
+  });
+  const files = walk(vendorDir);
+  assert.equal(files.some((f) => /(?:^|[\\/])SKILL\.md$/.test(f)), false, 'vendor/diagram-design must not contain SKILL.md');
+  assert.equal(files.some((f) => /(?:^|[\\/])package\.json$/.test(f)), false, 'vendor/diagram-design must not contain package.json');
+  assert.equal(files.some((f) => /(?:^|[\\/])example-.*\.html$/.test(f)), false, 'vendor/diagram-design must not contain example-*.html');
 });
 
 test('install: skills/.mcp.json points Claude Code and Grok Build to am-mcp.mjs inside the plugin root', () => {

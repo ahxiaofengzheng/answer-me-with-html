@@ -44,7 +44,7 @@ export function installAntigravity({
   cpSync(join(skillSrc, 'scripts', 'am.mjs'), join(dest, 'skills', 'answer-me-with-html', 'scripts', 'am.mjs'));
   cpSync(join(skillSrc, 'scripts', 'am-mcp.mjs'), join(dest, 'skills', 'answer-me-with-html', 'scripts', 'am-mcp.mjs'));
 
-  for (const optionalDir of ['references', 'licenses']) {
+  for (const optionalDir of ['references', 'licenses', 'vendor']) {
     const dir = join(skillSrc, optionalDir);
     if (existsSync(dir)) {
       cpSync(dir, join(dest, 'skills', 'answer-me-with-html', optionalDir), { recursive: true, dereference: true });
