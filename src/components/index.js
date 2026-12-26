@@ -14,10 +14,20 @@ import api from './api.js';
 import ask from './ask.js';
 import chart from './chart.js';
 import steps from './steps.js';
+import diagram from './diagram.js';
 
 export { ComponentError } from './error.js';
 
-const ALL = [callout, kv, timeline, annot, tree, limits, chart, sequence, flow, state, er, classDiagram, api, ask, steps];
+const ALL = [callout, kv, timeline, annot, tree, limits, chart, sequence, flow, state, er, classDiagram, api, ask, steps, diagram];
 
 export const COMPONENTS = new Map(ALL.map((c) => [c.name, c]));
 export const RAW_LANGS = new Set(['html', 'svg']);
+
+// Resolve a fence language to its component, mapping the diagram-design alias to diagram without duplicating COMPONENTS entries.
+export function getComponent(lang) {
+  return COMPONENTS.get(lang === 'diagram-design' ? 'diagram' : lang);
+}
+
+export function hasComponent(lang) {
+  return Boolean(getComponent(lang));
+}

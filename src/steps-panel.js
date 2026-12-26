@@ -1,13 +1,14 @@
 // A panel with a steps block: find the code block and the diagram it links, draw the diagram with the steps, number the code lines,
 // and check every step against both. With a diagram and no code block the panel is in explain mode: the steps are the explanation list. A panel with no steps block takes the ordinary path. Every problem is a RenderError at the
 // draft line it belongs to, so one run reports them all; a panel with a problem still renders its blocks, and the page is not written.
-import { COMPONENTS, RAW_LANGS, ComponentError } from './components/index.js';
+import { COMPONENTS, getComponent, hasComponent, RAW_LANGS, ComponentError } from './components/index.js';
 import { parseSteps, makeLink, markCodeLines, stepsBlock, explainList, linesName, groupSvg, normalize } from './steps.js';
 
 const isFence = (b, lang) => b.type === 'fence' && b.lang === lang;
-const isCode = (b) => b.type === 'fence' && !COMPONENTS.has(b.lang) && !RAW_LANGS.has(b.lang);
+const isCode = (b) => b.type === 'fence' && !hasComponent(b.lang) && !RAW_LANGS.has(b.lang);
 // The components that draw a diagram, and the ones of them that steps can link so far.
-const DIAGRAMS = new Set(['flow', 'state', 'tree', 'er', 'class', 'sequence', 'timeline', 'chart']);
+const DIAGRAMS = new Set(['flow', 'state', 'tree', 'er', 'class', 'sequence', 'timeline', 'chart', 'diagram']);
+const isDiagram = (b) => b.type === 'fence' && DIAGRAMS.has(getComponent(b.lang)?.name ?? b.lang);
 const LINKED = ['flow', 'state', 'tree'];
 
 const article = (word) => (/^[aeiou]/.test(word) ? 'an' : 'a');
@@ -17,7 +18,7 @@ const quote = (labels) => [...new Set(labels.map((l) => String(l).replace(/`/g, 
 // The two blocks a steps block links, or null after reporting why a panel has none to link.
 function pickBlocks(rest, first, problem) {
   const codes = rest.filter(isCode);
-  const diagrams = rest.filter((b) => b.type === 'fence' && DIAGRAMS.has(b.lang));
+  const diagrams = rest.filter(isDiagram);
   if (codes.length === 0 && diagrams.length === 0) return problem('steps: needs a code block or a diagram in the same panel; add the code the steps walk through, or the diagram they explain', first.line);
   if (codes.length > 1) return problem(`steps: link one code block, not ${codes.length}; give each code block its own panel and steps block`, first.line);
   if (diagrams.length > 1) return problem(`steps: link one diagram, not ${diagrams.length}; give each diagram its own panel and steps block`, first.line);
@@ -40,7 +41,7 @@ export function renderPanel(blocks, ctx, host) {
   if (!first || ctx.video) return renderBlocks(blocks, ctx);
 
   const rest = blocks.filter((b) => !isFence(b, 'steps'));
-  const explain = !rest.some(isCode) && rest.some((b) => b.type === 'fence' && DIAGRAMS.has(b.lang));
+  const explain = !rest.some(isCode) && rest.some(isDiagram);
   const example = explain ? EXPLAIN_EXAMPLE : COMPONENTS.get('steps').example;
   const problem = (message, line) => {
     const err = new RenderError(message, { line, component: 'steps', example });

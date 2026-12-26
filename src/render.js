@@ -2,7 +2,7 @@
 
 import { parseDocLoose, ParseError, raiseAll, applyOverrides, frontmatterLine, CHOICES } from './parse.js';
 import { md, collectHtmlNotes } from './markdown.js';
-import { COMPONENTS, RAW_LANGS, ComponentError } from './components/index.js';
+import { getComponent, hasComponent, RAW_LANGS, ComponentError } from './components/index.js';
 import { TEMPLATES } from './templates/index.js';
 import { pageCss } from './themes/index.js';
 import { BUILTIN, AUTO, pickTheme } from './themes/registry.js';
@@ -73,9 +73,9 @@ export function renderDoc(source, overrides = {}, defaults = {}, { themes = BUIL
   const ui = language.ui;
   const ctx = { seq: 0, stats, errors, ui, dir: language.dir, scale, images: { baseDir, known: knownImages }, code: { baseDir: codeDir, known: knownCode } };
   // A panel-only component in the intro is an error of its own, and the block renders nothing.
-  const loose = doc.intro.filter((b) => b.type === 'fence' && COMPONENTS.get(b.lang)?.panelOnly);
+  const loose = doc.intro.filter((b) => b.type === 'fence' && getComponent(b.lang)?.panelOnly);
   for (const b of loose) {
-    errors.push(new RenderError(`${b.lang} belongs in a panel: put it under the ## heading of the panel the answer changes`, { line: b.line, component: b.lang, example: COMPONENTS.get(b.lang).example }));
+    errors.push(new RenderError(`${b.lang} belongs in a panel: put it under the ## heading of the panel the answer changes`, { line: b.line, component: b.lang, example: getComponent(b.lang).example }));
   }
   const introHtml = renderBlocks(doc.intro.filter((b) => !loose.includes(b)), ctx);
   const host = { renderBlocks, renderBlock, RenderError };
@@ -97,7 +97,7 @@ export function renderDoc(source, overrides = {}, defaults = {}, { themes = BUIL
 
 // A diagram, another component or a raw html / svg block anywhere in the draft.
 function hasVisuals({ intro, panels }) {
-  return [...intro, ...panels.flatMap((p) => p.blocks)].some((b) => b.type === 'fence' && (COMPONENTS.has(b.lang) || RAW_LANGS.has(b.lang)));
+  return [...intro, ...panels.flatMap((p) => p.blocks)].some((b) => b.type === 'fence' && (hasComponent(b.lang) || RAW_LANGS.has(b.lang)));
 }
 
 // ctx.errors: an array that collects the RenderError of each block, so one run finds every broken block; a failing block renders
@@ -195,15 +195,16 @@ function renderFence(block, ctx) {
     }
     return text;
   }
-  const comp = COMPONENTS.get(lang);
+  const comp = getComponent(lang);
   if (!comp) return codeBlock(block, ctx);
   if (comp.pageOnly && ctx.video) throw new RenderError(`${lang} works on a page only; ${comp.pageOnlyReason ?? 'a video cannot show it'}`, { line, component: lang, example: comp.example });
-  ctx.stats.components[lang] = (ctx.stats.components[lang] ?? 0) + 1;
+  ctx.stats.components[comp.name] = (ctx.stats.components[comp.name] ?? 0) + 1;
   try {
     const warn = ({ line: at = 0, message }) => ctx.stats.componentWarnings?.push({ line: line + at, component: lang, message });
     const html = comp.render(text, {
       args, uid: () => `am${++ctx.seq}`, ui: ctx.ui, dir: ctx.dir ?? 'ltr', video: ctx.video, warn, line,
-      render: (blocks) => renderBlocks(blocks, ctx), link: block.link,
+      inAskPreview: Boolean(ctx.inAskPreview),
+      render: (blocks, extra) => renderBlocks(blocks, extra ? { ...ctx, ...extra } : ctx), link: block.link,
     });
     // A component's own svg is measured in viewBox units at fixed text sizes, so the whole box takes the factor. Raw svg / html blocks
     // bypass this function, and a video never scales. A component that renders nested blocks scales each one itself, so its output

@@ -10,7 +10,7 @@ import { renderDoc, RenderError, LintError } from './render.js';
 import { parseDoc, ParseError, CHOICES, VOICES } from './parse.js';
 import { lintDoc, formatWarning } from './lint/ste.js';
 import { resolveLanguage } from './language.js';
-import { COMPONENTS } from './components/index.js';
+import { COMPONENTS, getComponent } from './components/index.js';
 import { themeNames, getTheme, loadThemes } from './themes/registry.js';
 import { readThemeFile } from './themes/user.js';
 import { cmdThemeMarket, THEME_MARKET_USAGE } from './theme-market.js';
@@ -1139,7 +1139,7 @@ function cmdHelp(name, { print, fail }) {
   if (name === 'theme') return print(THEME_HELP), 0;
   if (name === 'explorer') return print(EXPLORER_HELP), 0;
   if (name === 'html' || name === 'svg') return print(RAW_HELP.replace(/LANG/g, name)), 0;
-  const comp = COMPONENTS.get(name);
+  const comp = getComponent(name);
   if (!comp) {
     fail(`✗ No component named "${name}". Available: ${[...COMPONENTS.keys()].join(', ')}, html, svg, format, code, image, video, export, patch, theme, explorer`);
     return 2;

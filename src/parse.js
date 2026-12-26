@@ -2,7 +2,7 @@
 // Structure splitting only, no rendering. All line numbers are 1-based source-file lines, for error messages and the STE lint.
 
 import { themeNames, AUTO } from './themes/registry.js';
-import { COMPONENTS } from './components/index.js';
+import { hasComponent } from './components/index.js';
 import { previewEnd } from './components/ask.js';
 import { parseAttrs, coerce, unquote } from './attrs.js';
 
@@ -192,7 +192,7 @@ function splitSections(lines, start, errors, notes) {
     }
     const colon = indented ? null : line.match(COLON_OPEN);
     const colonName = colon?.[2].toLowerCase();
-    if (colon && COMPONENTS.has(colonName)) {
+    if (colon && hasComponent(colonName)) {
       flushMd();
       const close = findColonClose(lines, i, colon[1], colonName);
       if (close === -1) throw new ParseError(`fenced block ${colon[1]}${colon[2]} is not closed`, i + 1);
