@@ -395,9 +395,9 @@ if (replyBtn) {
   };
 
   const EXCLUDED_SEL = '.am-comment, .am-comment-btn, .am-quote-pop, .am-remark-pop, input, textarea, select, [contenteditable="true"], [contenteditable=""]';
-  const SKIP_NODE_SEL = '.am-comment, .am-comment-btn, .am-mark-note, .am-code-copy, .am-diagram-expand, button, script, style';
-  const BLOCK_TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr, dt, dd, figure, div.am-math-block, .am-callout, .am-tl-item, .am-annot, .am-lim, .am-codeblock, .am-ln';
-  const CELL_TEXT_SEL = 'td, th, .am-kv-cell, .am-timeline--h .am-tl-when, .am-timeline--h .am-tl-title';
+  const SKIP_NODE_SEL = '.am-comment, .am-comment-btn, .am-mark-note, .am-code-copy, .am-diagram-expand, .am-dd-toolbar, button, script, style';
+  const BLOCK_TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr, dt, dd, figure, div.am-math-block, .am-callout, .am-tl-item, .am-annot, .am-lim, .am-codeblock, .am-ln, .am-dd-node, .am-dd-card, .am-dd-detail, .am-dd-stage, .am-dd-lane, .am-dd-row, .am-dd-zone, .am-dd-legend-item';
+  const CELL_TEXT_SEL = 'td, th, .am-kv-cell, .am-timeline--h .am-tl-when, .am-timeline--h .am-tl-title, .am-dd-edge-label, .am-dd-node-tag, .am-dd-node-title, .am-dd-node-sub, .am-dd-tag, .am-dd-cell';
 
   const extractRangeText = (range, panel) => {
     const out = [];

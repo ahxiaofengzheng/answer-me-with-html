@@ -1000,3 +1000,259 @@ test('diagram runtime: tabs mode toggles aria-selected, hidden panels, and suppo
   assert.equal(tabB.getAttribute('aria-selected'), 'true');
   assert.equal(panelB.hidden, false);
 });
+
+function extractQuoteConst(src, name) {
+  const m = src.match(new RegExp(`const ${name} = '([^']+)';`));
+  assert.ok(m, `expected ${name} constant`);
+  return m[1];
+}
+
+function splitTopLevelSelectors(input) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i++) {
+    if (input[i] === '(') depth++;
+    else if (input[i] === ')') depth--;
+    else if (input[i] === ',' && depth === 0) {
+      parts.push(input.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start).trim());
+  return parts.filter(Boolean);
+}
+
+function matchesSelector(el, sel) {
+  const s = sel.trim();
+  if (!s) return false;
+  const list = splitTopLevelSelectors(s);
+  if (list.length > 1) return list.some((part) => matchesSelector(el, part));
+
+  // Split descendant combinator outside parens.
+  const tokens = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')') depth--;
+    else if (/\s/.test(s[i]) && depth === 0) {
+      if (i > start) tokens.push(s.slice(start, i));
+      while (i + 1 < s.length && /\s/.test(s[i + 1])) i++;
+      start = i + 1;
+    }
+  }
+  if (start < s.length) tokens.push(s.slice(start));
+  if (tokens.length > 1) {
+    if (!matchesSelector(el, tokens[tokens.length - 1])) return false;
+    const prefix = tokens.slice(0, -1).join(' ');
+    let cur = el.parentElement;
+    while (cur) {
+      if (matchesSelector(cur, prefix)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  let rest = tokens[0];
+  while (rest) {
+    if (rest.startsWith(':is(') || rest.startsWith(':not(')) {
+      const negate = rest.startsWith(':not(');
+      let d = 0;
+      let end = -1;
+      for (let i = rest.indexOf('('); i < rest.length; i++) {
+        if (rest[i] === '(') d++;
+        else if (rest[i] === ')') {
+          d--;
+          if (d === 0) { end = i; break; }
+        }
+      }
+      assert.ok(end > 0, `unbalanced pseudo-class in selector: ${rest}`);
+      const inner = rest.slice(rest.indexOf('(') + 1, end);
+      const hit = matchesSelector(el, inner);
+      if (negate ? hit : !hit) return false;
+      rest = rest.slice(end + 1);
+      continue;
+    }
+    if (rest.startsWith('*')) {
+      rest = rest.slice(1);
+      continue;
+    }
+    const tagMatch = rest.match(/^[a-zA-Z][\w-]*/);
+    if (tagMatch) {
+      if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+      continue;
+    }
+    const classMatch = rest.match(/^\.([\w-]+)/);
+    if (classMatch) {
+      if (!el.classList.contains(classMatch[1])) return false;
+      rest = rest.slice(classMatch[0].length);
+      continue;
+    }
+    const attrMatch = rest.match(/^\[([^\]=~|^$*]+)(?:="([^"]*)")?\]/);
+    if (attrMatch) {
+      if (!el.hasAttribute(attrMatch[1])) return false;
+      if (attrMatch[2] !== undefined && el.getAttribute(attrMatch[1]) !== attrMatch[2]) return false;
+      rest = rest.slice(attrMatch[0].length);
+      continue;
+    }
+    throw new Error(`unsupported selector token in test matcher: ${rest} (from ${sel})`);
+  }
+  return true;
+}
+
+function makeMiniNode(tag, attrs = {}, children = []) {
+  const classes = new Set((attrs.class ?? '').split(/\s+/).filter(Boolean));
+  const attrMap = new Map(Object.entries(attrs).filter(([k]) => k !== 'class'));
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    parentElement: null,
+    childNodes: [],
+    classList: { contains: (c) => classes.has(c) },
+    hasAttribute: (k) => attrMap.has(k),
+    getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
+    matches: (sel) => matchesSelector(el, sel),
+    closest(sel) {
+      let cur = el;
+      while (cur) {
+        if (cur.nodeType === 1 && cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+  };
+  for (const child of children) {
+    const node = typeof child === 'string'
+      ? { nodeType: 3, data: child, parentElement: el }
+      : Object.assign(child, { parentElement: el });
+    el.childNodes.push(node);
+  }
+  return el;
+}
+
+test('diagram select & ask: reply.js selectors include .am-dd-* and extractRangeText produces clean text', () => {
+  const replySrc = readFileSync(new URL('../src/runtime/reply.js', import.meta.url), 'utf8');
+  const skipSel = extractQuoteConst(replySrc, 'SKIP_NODE_SEL');
+  const blockSel = extractQuoteConst(replySrc, 'BLOCK_TEXT_SEL');
+  const cellSel = extractQuoteConst(replySrc, 'CELL_TEXT_SEL');
+
+  for (const s of ['.am-dd-node', '.am-dd-card', '.am-dd-detail', '.am-dd-stage', '.am-dd-lane', '.am-dd-row', '.am-dd-zone', '.am-dd-legend-item']) {
+    assert.ok(splitTopLevelSelectors(blockSel).includes(s), `BLOCK_TEXT_SEL includes ${s}`);
+  }
+  for (const s of ['.am-dd-edge-label', '.am-dd-node-tag', '.am-dd-node-title', '.am-dd-node-sub', '.am-dd-tag', '.am-dd-cell']) {
+    assert.ok(splitTopLevelSelectors(cellSel).includes(s), `CELL_TEXT_SEL includes ${s}`);
+  }
+  assert.ok(splitTopLevelSelectors(skipSel).includes('.am-dd-toolbar'), 'SKIP_NODE_SEL skips .am-dd-toolbar');
+
+  const start = replySrc.indexOf('const SKIP_NODE_SEL =');
+  const end = replySrc.indexOf('const selectionTarget =');
+  assert.ok(start > 0 && end > start, 'found extractRangeText block in reply.js');
+  const extractRangeText = runInNewContext(`${replySrc.slice(start, end)}\nextractRangeText;`, {
+    WJ: /\u2060/g,
+  });
+
+  const panel = makeMiniNode('section', { class: 'am-panel', id: 'panel-A' }, [
+    makeMiniNode('div', { class: 'am-dd', 'data-dd-explore': '' }, [
+      makeMiniNode('div', { class: 'am-dd-toolbar', 'data-dd-ui': '' }, [
+        makeMiniNode('label', { class: 'am-dd-filter' }, ['sync']),
+        makeMiniNode('button', { type: 'button' }, ['Reset']),
+      ]),
+      makeMiniNode('div', { class: 'am-dd-stage' }, [
+        makeMiniNode('div', { class: 'am-dd-zone' }, [
+          makeMiniNode('div', { class: 'am-dd-node', 'data-dd-node': 'gw' }, [
+            makeMiniNode('span', { class: 'am-dd-node-tag' }, ['EDGE']),
+            makeMiniNode('span', { class: 'am-dd-node-title' }, ['Gateway']),
+            makeMiniNode('span', { class: 'am-dd-node-sub' }, ['TLS']),
+          ]),
+          makeMiniNode('span', { class: 'am-dd-edge-label' }, ['HTTP']),
+          makeMiniNode('div', { class: 'am-dd-node', 'data-dd-node': 'api' }, [
+            makeMiniNode('span', { class: 'am-dd-node-title' }, ['API']),
+          ]),
+        ]),
+      ]),
+      makeMiniNode('div', { class: 'am-dd-details' }, [
+        makeMiniNode('div', { class: 'am-dd-detail', 'data-dd-detail': 'api' }, [
+          makeMiniNode('dt', {}, ['API']),
+          makeMiniNode('dd', {}, ['Routes calls.']),
+        ]),
+      ]),
+      makeMiniNode('div', { class: 'am-dd-legend' }, [
+        makeMiniNode('span', { class: 'am-dd-legend-item' }, ['Solid: sync']),
+        makeMiniNode('span', { class: 'am-dd-legend-item' }, ['Dashed: async']),
+      ]),
+    ]),
+  ]);
+
+  const fullRange = {
+    startContainer: null,
+    endContainer: null,
+    startOffset: 0,
+    endOffset: 0,
+    intersectsNode: () => true,
+  };
+  assert.equal(
+    extractRangeText(fullRange, panel),
+    [
+      'EDGE Gateway TLS',
+      'HTTP',
+      'API',
+      'API',
+      'Routes calls.',
+      'Solid: sync',
+      'Dashed: async',
+    ].join('\n'),
+  );
+});
+
+test('diagram select & ask: remark.js BLOCK and LIVE target nodes/details/cards and ignore toolbar', () => {
+  const remarkSrc = readFileSync(new URL('../src/runtime/remark.js', import.meta.url), 'utf8');
+  const blockSel = extractQuoteConst(remarkSrc, 'BLOCK');
+  const liveSel = extractQuoteConst(remarkSrc, 'LIVE');
+
+  for (const s of ['.am-dd-node', '.am-dd-card', '.am-dd-detail', '.am-dd-stage', '.am-dd-lane', '.am-dd']) {
+    assert.ok(blockSel.includes(s), `remark BLOCK includes ${s}`);
+  }
+  for (const s of ['.am-dd-toolbar *', '.am-dd-node *', '.am-dd-detail *']) {
+    assert.ok(blockSel.includes(s), `remark BLOCK excludes ${s}`);
+  }
+  assert.ok(splitTopLevelSelectors(liveSel).includes('.am-dd-toolbar'), 'remark LIVE includes .am-dd-toolbar');
+
+  const start = remarkSrc.indexOf('const BLOCK =');
+  const end = remarkSrc.indexOf('const WJ =');
+  assert.ok(start > 0 && end > start, 'found blockAt block in remark.js');
+  const blockAt = runInNewContext(`${remarkSrc.slice(start, end)}\nblockAt;`);
+
+  const filterText = makeMiniNode('span', {}, ['sync']);
+  const filterLabel = makeMiniNode('label', { class: 'am-dd-filter' }, [filterText]);
+  const toolbar = makeMiniNode('div', { class: 'am-dd-toolbar', 'data-dd-ui': '' }, [filterLabel]);
+
+  const nodeTitle = makeMiniNode('span', { class: 'am-dd-node-title' }, ['API']);
+  const nodePara = makeMiniNode('p', {}, ['Routes calls']);
+  const node = makeMiniNode('div', { class: 'am-dd-node', 'data-dd-node': 'api' }, [nodeTitle, nodePara]);
+  const stage = makeMiniNode('div', { class: 'am-dd-stage' }, [node]);
+
+  const detailDt = makeMiniNode('dt', {}, ['API']);
+  const detailDd = makeMiniNode('dd', {}, ['Routes calls.']);
+  const detail = makeMiniNode('div', { class: 'am-dd-detail', 'data-dd-detail': 'api' }, [detailDt, detailDd]);
+
+  const cardPara = makeMiniNode('p', {}, ['Card note']);
+  const card = makeMiniNode('div', { class: 'am-dd-card' }, [cardPara]);
+  const lane = makeMiniNode('div', { class: 'am-dd-lane' }, []);
+  const dd = makeMiniNode('div', { class: 'am-dd' }, [toolbar, stage, detail, card, lane]);
+  makeMiniNode('main', {}, [dd]);
+
+  assert.equal(blockAt(nodeTitle), node, 'clicking node title targets .am-dd-node');
+  assert.equal(blockAt(nodePara), node, 'clicking p inside node targets .am-dd-node');
+  assert.equal(blockAt(detailDt), detail, 'clicking dt inside detail targets .am-dd-detail');
+  assert.equal(blockAt(detailDd), detail, 'clicking dd inside detail targets .am-dd-detail');
+  assert.equal(blockAt(card), card, 'clicking card targets .am-dd-card');
+  assert.equal(blockAt(cardPara), cardPara, 'clicking p inside card still targets p');
+  assert.equal(blockAt(stage), stage, 'clicking stage targets .am-dd-stage');
+  assert.equal(blockAt(lane), lane, 'clicking lane targets .am-dd-lane');
+  assert.equal(blockAt(dd), dd, 'clicking diagram shell targets .am-dd');
+  assert.equal(blockAt(toolbar), null, 'clicking toolbar returns null');
+  assert.equal(blockAt(filterLabel), null, 'clicking filter label inside toolbar returns null');
+  assert.equal(blockAt(filterText), null, 'clicking filter text inside toolbar returns null');
+});
