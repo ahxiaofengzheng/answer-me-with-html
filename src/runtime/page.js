@@ -65,7 +65,7 @@
     const setScale = (next, remember = false) => {
       value = Math.min(max, Math.max(min, Number((Math.round(next / step) * step).toFixed(2))));
       root.style.setProperty('--am-scale', String(value));
-      for (const svg of document.querySelectorAll('.am-diagram:not(.am-lightbox-canvas) > svg:is([role="img"], [role="group"])')) {
+      for (const svg of document.querySelectorAll('.am-diagram:not(.am-lightbox-canvas) > svg:is([role="img"], [role="group"]), .am-dd-plot > svg')) {
         const box = svg.viewBox?.baseVal;
         if (!box || !(box.width > 0) || !(box.height > 0)) continue;
         svg.setAttribute('width', String(Math.ceil(box.width * value)));
@@ -198,7 +198,7 @@
   // hides content past its left or right edge it carries am-more-left / am-more-right, and base.css fades that edge. The sides are
   // physical because a box can read in the other direction than the page (code stays left to right on a right-to-left page); there
   // scrollLeft counts down from 0, so the hidden amounts use its size.
-  const scrollers = document.querySelectorAll('.am-diagram:not(.am-lightbox-canvas), .am-code, .am-annot-scroll');
+  const scrollers = document.querySelectorAll('.am-diagram:not(.am-lightbox-canvas), .am-dd, .am-code, .am-annot-scroll');
   const markMore = (el) => {
     const hidden = el.scrollWidth - el.clientWidth;
     let left = false;

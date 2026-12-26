@@ -336,6 +336,9 @@ const hasImageTag = (html) => [...html.matchAll(TAG_OR_COMMENT)].some((m) => m[1
 // A chart (src/components/chart.js) needs its own styles, as a formula needs the math ones.
 export const hasChart = (html) => html.includes('class="am-diagram am-chart"');
 
+// An interactive HTML diagram (src/components/diagram.js) needs diagram-design.css only when rendered.
+export const hasDiagramDesign = (html) => /\bclass="[^"]*\bam-dd\b/.test(html);
+
 // A flow node with a subtitle needs its style.
 export const hasSubtitle = (html) => html.includes('class="am-node-sub"');
 
@@ -398,7 +401,7 @@ ${cspMeta([script], { live: true })}
 <meta name="generator" content="Answer me with HTML ${VERSION}">
 <title>${esc(meta.title || 'Answer me with HTML')}</title>
 <style>
-${pageCss(embedded, { diff: body.includes('class="am-codeblock am-codeblock--diff"'), delta: hasDelta(body), rtl: language.dir === 'rtl', math: hasMath(body), chart: hasChart(body), subtitle: hasSubtitle(body), steps: hasSteps(body), explorer: isExplorer, image: hasImages, table: interactiveTable, update: Boolean(update), closeAfter, scale })}${resizable ? '\n' + WIDTH_CSS : ''}
+${pageCss(embedded, { diff: body.includes('class="am-codeblock am-codeblock--diff"'), delta: hasDelta(body), rtl: language.dir === 'rtl', math: hasMath(body), chart: hasChart(body), diagramDesign: hasDiagramDesign(body), subtitle: hasSubtitle(body), steps: hasSteps(body), explorer: isExplorer, image: hasImages, table: interactiveTable, update: Boolean(update), closeAfter, scale })}${resizable ? '\n' + WIDTH_CSS : ''}
 </style>
 </head>
 <body>

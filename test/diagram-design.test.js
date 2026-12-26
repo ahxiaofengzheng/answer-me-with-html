@@ -1,7 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { Writable } from 'node:stream';
-import { renderDoc, RenderError } from '../src/render.js';
+import { renderDoc, RenderError, hasDiagramDesign } from '../src/render.js';
+import { DD_CSS } from '../src/assets.js';
+import { pageCss } from '../src/themes/index.js';
+import { typeScaleCss } from '../src/themes/type-scale.js';
 import { renderVideo } from '../src/video/render.js';
 import { parseDoc } from '../src/parse.js';
 import { lintDoc } from '../src/lint/ste.js';
@@ -363,4 +368,179 @@ test('render: ask option previews preserve monotonic unique uid() values across 
   assert.equal(previewIds.length, 2);
   const all = [askName, ...previewIds, diagramId];
   assert.deepEqual(all, ['am1', 'am2', 'am3', 'am4']);
+});
+
+test('diagram css: pages with diagram include theme-mapped DD_CSS, interactive states, user-select, and print rules', () => {
+  const draft = ['## A Styled', '```diagram', VALID_BODY, '```'].join('\n');
+  const { html } = renderDoc(draft);
+  assert.equal(hasDiagramDesign('<div class="am-dd" id="am1"></div>'), true);
+  assert.equal(hasDiagramDesign('<div class="am-panel"></div>'), false);
+
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+  assert.ok(styleBlock.includes('.am-dd'), 'rendered diagram page includes .am-dd styles');
+  assert.ok(styleBlock.includes(DD_CSS.trim()), 'rendered diagram page embeds DD_CSS verbatim');
+
+  for (const token of ['--paper', '--ink', '--accent', '--line', '--line-2', '--fill', '--font-sans', '--font-mono']) {
+    assert.ok(DD_CSS.includes(`var(${token}`), `DD_CSS references ${token}`);
+  }
+  assert.match(DD_CSS, /\.am-dd-node\s*\{[^}]*user-select:\s*text;/, '.am-dd-node enables text selection');
+  assert.match(DD_CSS, /\.am-dd-wires\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;[^}]*pointer-events:\s*none;[^}]*z-index:\s*0;/);
+  assert.match(DD_CSS, /\.am-dd-node\s*\{[^}]*z-index:\s*1;/);
+
+  for (const selector of [
+    '.am-dd', '.am-dd--wide', '.am-dd-head', '.am-dd-eyebrow', '.am-dd-sub', '.am-dd-subtitle',
+    '.am-dd-toolbar', '.am-dd-filter', '.am-dd-tabs', '.am-dd-tab[aria-selected="true"]',
+    '.am-dd-stage', '.am-dd-stage--coords', '.am-dd-wires', '.am-dd-plot',
+    '.am-dd-zone', '.am-dd-node', '.am-dd-node--accent', '.am-dd-node--link',
+    '.am-dd-node--muted', '.am-dd-node--dashed', '.am-dd-node--boundary',
+    '.am-dd-node-tag', '.am-dd-node-title', '.am-dd-node-sub', '.am-dd-edge-label',
+    '.am-dd-details', '.am-dd-detail', '.am-dd-cards', '.am-dd-card',
+    '.am-dd-legend', '.am-dd-legend-item',
+    '.am-dd-layers', '.am-dd-kanban', '.am-dd-matrix', '.am-dd-timeline',
+    '.am-dd-quadrant', '.am-dd-bytes', '.am-dd-unit-grid', '.am-dd-bars',
+    '.is-dimmed', '.is-filtered', '[data-dd-node][aria-pressed="true"]',
+    '[data-dd-detail].is-selected', '.is-step-active', '.is-step-dim', '.am-dd-status',
+  ]) {
+    assert.ok(DD_CSS.includes(selector), `DD_CSS styles ${selector}`);
+  }
+
+  const printBlock = DD_CSS.match(/@media\s+print\s*\{([\s\S]*)\}\s*$/)?.[1] ?? '';
+  assert.match(printBlock, /\[data-dd-ui\][\s\S]*display:\s*none\s*!important/);
+  assert.match(printBlock, /\[data-dd-reset\][\s\S]*display:\s*none\s*!important/);
+  assert.match(printBlock, /\.am-dd\s+\.is-dimmed[\s\S]*\.am-dd\s+\.is-step-dim[\s\S]*opacity:\s*1\s*!important/);
+});
+
+test('diagram css: pages without diagram omit DD_CSS and match default pageCss', () => {
+  const plain = renderDoc('## A Plain\nJust text.\n```flow\nA -> B\n```\n').html;
+  const styleBlock = plain.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+  assert.doesNotMatch(styleBlock, /\.am-dd\b/);
+  assert.equal(pageCss(), pageCss(undefined, { diagramDesign: false }));
+  assert.ok(!pageCss(undefined, { diagramDesign: false }).includes('.am-dd'));
+  assert.ok(pageCss(undefined, { diagramDesign: true }).includes('.am-dd'));
+});
+
+test('diagram css: diagram-design.css uses only defined type-scale tokens and no literal px font sizes', () => {
+  const defined = new Set([...typeScaleCss().matchAll(/--(am-fs-(?:d-)?[\w-]+|am-ln-[\w-]+)\s*:/g)].map((m) => m[1]));
+  const used = [...DD_CSS.matchAll(/var\(--(am-fs-(?:d-)?[\w-]+|am-ln-[\w-]+)/g)].map((m) => m[1]);
+  assert.ok(used.length > 0, 'DD_CSS uses type-scale tokens');
+  for (const name of used) assert.ok(defined.has(name), `--${name} must exist in typeScaleCss()`);
+
+  const pxFonts = [...DD_CSS.matchAll(/\b(font|font-size)\s*:\s*([^;{}]*)/g)]
+    .filter(([, , value]) => /\b[\d.]+px\b/.test(value))
+    .map(([decl]) => decl.trim());
+  assert.deepEqual(pxFonts, [], 'DD_CSS must not hard-code px font sizes');
+});
+
+test('diagram css: inline-assets bundles DD_CSS and export CHROME_CSS hides [data-dd-ui]', () => {
+  const inlineAssetsSrc = readFileSync(new URL('../scripts/inline-assets.mjs', import.meta.url), 'utf8');
+  assert.match(inlineAssetsSrc, /export const DD_CSS = \$\{JSON\.stringify\(read\('\.\.\/src\/themes\/diagram-design\.css'\)\)\};/);
+
+  const exportSrc = readFileSync(new URL('../src/export.js', import.meta.url), 'utf8');
+  const chromeCss = exportSrc.match(/const CHROME_CSS = `([\s\S]*?)`;/)?.[1] ?? '';
+  assert.ok(chromeCss.includes('[data-dd-ui]'), 'CHROME_CSS hides [data-dd-ui]');
+});
+
+test('diagram scale: renderDoc keeps .am-dd-wires svg dimensions unchanged at scale 1.5', () => {
+  const draft = [
+    '## A Wires',
+    '```diagram',
+    '<div class="am-dd" data-dd-explore>',
+    '  <div class="am-dd-stage am-dd-stage--coords">',
+    '    <svg class="am-dd-wires" aria-hidden="true" viewBox="0 0 600 300" width="600" height="300"><path d="M0 0 L600 300"/></svg>',
+    '    <div class="am-dd-node" data-dd-node="a">A</div>',
+    '  </div>',
+    '</div>',
+    '```',
+  ].join('\n');
+
+  const { html } = renderDoc(draft, {}, {}, { scale: 1.5 });
+  assert.match(html, /<svg class="am-dd-wires" aria-hidden="true" viewBox="0 0 600 300" width="600" height="300">/);
+});
+
+test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg only, and excludes .am-dd from lightbox', () => {
+  const makeSvg = (w, h) => {
+    const attrs = new Map([['width', String(w)], ['height', String(h)]]);
+    return {
+      viewBox: { baseVal: { width: w, height: h } },
+      setAttribute: (k, v) => attrs.set(k, v),
+      getAttribute: (k) => attrs.get(k),
+    };
+  };
+  const makeScroller = () => {
+    const classes = new Set();
+    return {
+      scrollWidth: 800,
+      clientWidth: 400,
+      scrollLeft: 0,
+      classList: {
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+        has: (name) => classes.has(name),
+      },
+      listeners: {},
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      prepended: [],
+      prepend(el) { this.prepended.push(el); },
+    };
+  };
+
+  const ddBox = makeScroller();
+  const plotSvg = makeSvg(400, 200);
+  const wiresSvg = makeSvg(600, 300);
+  const listeners = {};
+  const makeBtn = () => ({
+    dataset: { min: '0.8', max: '1.5', step: '0.05' },
+    hidden: true,
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, v); },
+    getAttribute(k) { return this.attrs.get(k) ?? null; },
+    removeAttribute(k) { this.attrs.delete(k); },
+    addEventListener(type, fn) { this[`on_${type}`] = fn; },
+  });
+  const scaleDown = makeBtn();
+  const scaleUp = makeBtn();
+  const queried = [];
+  const rootProps = new Map();
+  const document = {
+    documentElement: {
+      style: { setProperty: (k, v) => rootProps.set(k, v) },
+      getAttribute: () => null,
+      setAttribute: () => {},
+      classList: { add: () => {} },
+    },
+    body: { style: {} },
+    fonts: null,
+    createElement: () => ({ setAttribute: () => {}, addEventListener: () => {} }),
+    querySelector(sel) {
+      if (sel === '[data-am="scale-down"]') return scaleDown;
+      if (sel === '[data-am="scale-up"]') return scaleUp;
+      return null;
+    },
+    querySelectorAll(sel) {
+      queried.push(sel);
+      if (sel === '.am-diagram:not(.am-lightbox-canvas), .am-dd, .am-code, .am-annot-scroll') return [ddBox];
+      if (sel === '.am-diagram:not(.am-lightbox-canvas) > svg:is([role="img"], [role="group"]), .am-dd-plot > svg') return [plotSvg];
+      return [];
+    },
+  };
+  const pageJs = readFileSync(new URL('../src/runtime/page.js', import.meta.url), 'utf8');
+  runInNewContext(pageJs, {
+    document,
+    window: { dispatchEvent: () => {}, addEventListener: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '1', direction: 'ltr' }),
+    Event: class Event { constructor(type) { this.type = type; } },
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+  });
+
+  assert.equal(ddBox.classList.has('am-more-right'), true, '.am-dd gets horizontal scroll fade cue');
+  assert.ok(queried.includes('.am-diagram:not(.am-lightbox-canvas), .am-dd, .am-code, .am-annot-scroll'));
+  assert.equal(queried.includes('.am-diagram:not(.am-lightbox-canvas)'), true, 'lightbox stays scoped to .am-diagram');
+  assert.equal(ddBox.prepended.length, 0, '.am-dd does not receive a lightbox expand button');
+
+  scaleUp.on_click();
+  assert.equal(rootProps.get('--am-scale'), '1.05');
+  assert.equal(plotSvg.getAttribute('width'), '420');
+  assert.equal(plotSvg.getAttribute('height'), '210');
+  assert.equal(wiresSvg.getAttribute('width'), '600');
+  assert.equal(wiresSvg.getAttribute('height'), '300');
 });

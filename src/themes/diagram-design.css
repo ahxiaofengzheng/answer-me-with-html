@@ -1,0 +1,524 @@
+/* Interactive HTML diagrams (src/components/diagram.js). Emitted only when a page contains .am-dd.
+   Reads only am's existing theme tokens and type-scale variables, following a 4px grid, hairline borders, and zero drop shadows. */
+
+.am-dd {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--am-fs-text);
+  line-height: 1.45;
+  text-align: start;
+}
+.am-dd--wide { width: 100%; }
+.am-dd [hidden] { display: none; }
+
+/* Header */
+.am-dd-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+.am-dd-eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-label);
+  line-height: 1.3;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.am-dd-title {
+  margin: 0;
+  font-size: var(--am-fs-heading);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--ink);
+}
+.am-dd-sub,
+.am-dd-subtitle {
+  margin: 0;
+  font-size: var(--am-fs-small);
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+
+/* Interactive toolbar, filters, tabs, and step controls */
+.am-dd-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  background: var(--fill);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+}
+.am-dd-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-label);
+  line-height: 1.2;
+  color: var(--ink-2);
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.am-dd-filter:hover { border-color: var(--line); color: var(--ink); }
+.am-dd-filter input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+.am-dd-filter:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--ink);
+}
+
+.am-dd-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--fill);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+}
+.am-dd-tab {
+  padding: 4px 12px;
+  font-family: var(--font-sans);
+  font-size: var(--am-fs-small);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius) - 1px);
+  cursor: pointer;
+}
+.am-dd-tab:hover { color: var(--ink); }
+.am-dd-tab[aria-selected="true"] {
+  color: var(--ink);
+  background: var(--paper);
+  border-color: var(--line-2);
+  font-weight: 600;
+}
+.am-dd-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.am-dd-tab-panel { margin-top: 12px; }
+
+.am-dd-step-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.am-dd-toolbar [data-dd-step-action],
+.am-dd-toolbar [data-dd-reset],
+.am-dd [data-dd-reset] {
+  padding: 4px 8px;
+  font-family: var(--font-sans);
+  font-size: var(--am-fs-small);
+  line-height: 1.2;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.am-dd-toolbar [data-dd-step-action]:hover,
+.am-dd-toolbar [data-dd-reset]:hover,
+.am-dd [data-dd-reset]:hover { border-color: var(--ink-3); }
+.am-dd-toolbar [data-dd-step-action]:focus-visible,
+.am-dd-toolbar [data-dd-reset]:focus-visible,
+.am-dd [data-dd-reset]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.am-dd-toolbar [data-dd-step-action]:disabled { opacity: 0.45; cursor: default; }
+.am-dd-toolbar [data-dd-reset] { margin-inline-start: auto; }
+
+.am-dd-status {
+  margin: 0 0 8px;
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-label);
+  line-height: 1.3;
+  color: var(--ink-2);
+}
+[data-dd-step-note] {
+  margin-top: 8px;
+  padding: 8px 12px;
+  font-size: var(--am-fs-small);
+  color: var(--ink);
+  background: var(--accent-bg);
+  border: 1px solid var(--line-2);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: var(--radius);
+}
+
+/* Stage, wires, and geometric plot container */
+.am-dd-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(var(--dd-cols, auto-fit), minmax(min(160px, 100%), 1fr));
+  gap: var(--dd-gap, 12px);
+  padding: 16px;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+}
+.am-dd-stage--coords {
+  display: block;
+  min-width: var(--dd-w, auto);
+  min-height: var(--dd-h, 160px);
+}
+.am-dd-wires {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+.am-dd-wires path,
+.am-dd-wires line,
+.am-dd-wires polyline {
+  fill: none;
+  stroke: var(--edge-color, var(--ink-2));
+  stroke-width: 1.25;
+}
+.am-dd-wires marker path,
+.am-dd-wires polygon {
+  fill: var(--edge-color, var(--ink-2));
+}
+.am-dd-plot {
+  min-width: 0;
+  padding: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  overflow-x: auto;
+}
+.am-dd-plot > svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+/* Zones and selectable HTML nodes */
+.am-dd-zone {
+  position: relative;
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--ink) 2%, transparent);
+  border: 1px dashed var(--line-2);
+  border-radius: var(--radius);
+}
+.am-dd-zone > .am-dd-eyebrow { margin-bottom: 4px; }
+
+.am-dd-node {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  user-select: text;
+  overflow-wrap: break-word;
+  transition: opacity 0.15s, border-color 0.15s, background-color 0.15s;
+}
+.am-dd-node--accent {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.am-dd-node--link {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.am-dd-node--muted {
+  background: var(--fill);
+  border-color: var(--line-2);
+  color: var(--ink-2);
+}
+.am-dd-node--dashed,
+.am-dd-node--boundary {
+  border-style: dashed;
+  border-color: var(--ink-3);
+  background: var(--fill);
+}
+.am-dd-node-tag,
+.am-dd-tag {
+  display: inline-block;
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-tick);
+  line-height: 1.3;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.am-dd-node-title {
+  font-size: var(--am-fs-text);
+  font-weight: 600;
+  line-height: 1.3;
+  color: inherit;
+}
+.am-dd-node-sub,
+.am-dd-node-meta {
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-label);
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+
+.am-dd-edge-label {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-tick);
+  line-height: 1.2;
+  color: var(--ink-2);
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  user-select: text;
+  transition: opacity 0.15s, border-color 0.15s, color 0.15s;
+}
+
+/* Details directory, cards, and legend */
+.am-dd-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.am-dd-detail {
+  min-width: 0;
+  padding: 8px 12px;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  transition: border-color 0.15s, background-color 0.15s, opacity 0.15s;
+}
+.am-dd-detail dt {
+  margin: 0 0 4px;
+  font-size: var(--am-fs-small);
+  font-weight: 600;
+  color: var(--ink);
+}
+.am-dd-detail dd {
+  margin: 0;
+  font-size: var(--am-fs-small);
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.am-dd-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.am-dd-card {
+  min-width: 0;
+  padding: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  user-select: text;
+}
+
+.am-dd-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-2);
+}
+.am-dd-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-label);
+  line-height: 1.3;
+  color: var(--ink-2);
+  user-select: text;
+}
+
+/* Specialized pure-HTML layouts */
+.am-dd-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.am-dd-layers > * {
+  padding: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+}
+
+.am-dd-kanban {
+  display: grid;
+  grid-template-columns: repeat(var(--dd-cols, auto-fit), minmax(min(180px, 100%), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+.am-dd-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  background: var(--fill);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+}
+
+.am-dd-matrix {
+  display: grid;
+  grid-template-columns: repeat(var(--dd-cols, 3), minmax(min(96px, 100%), 1fr));
+  gap: 4px;
+}
+.am-dd-matrix .am-dd-cell,
+.am-dd-cell {
+  min-width: 0;
+  padding: 8px;
+  font-size: var(--am-fs-small);
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: calc(var(--radius) - 1px);
+}
+
+.am-dd-timeline {
+  display: grid;
+  gap: 8px;
+  padding-inline-start: 16px;
+  border-inline-start: 1px solid var(--line);
+}
+.am-dd-timeline .am-dd-row,
+.am-dd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.am-dd-quadrant {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px;
+  background: var(--fill);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.am-dd-quadrant > * {
+  min-width: 0;
+  padding: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+}
+
+.am-dd-bytes {
+  display: grid;
+  grid-template-columns: repeat(var(--dd-bits, 8), minmax(min(32px, 100%), 1fr));
+  gap: 0;
+  border-top: 1px solid var(--line);
+  border-inline-start: 1px solid var(--line);
+}
+.am-dd-bytes > * {
+  min-width: 0;
+  padding: 6px 4px;
+  font-family: var(--font-mono);
+  font-size: var(--am-fs-tick);
+  text-align: center;
+  background: var(--paper);
+  border-inline-end: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.am-dd-unit-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--dd-cols, 10), minmax(12px, 1fr));
+  gap: 4px;
+}
+.am-dd-unit-grid > * {
+  aspect-ratio: 1;
+  background: var(--fill);
+  border: 1px solid var(--line-2);
+  border-radius: 2px;
+}
+
+.am-dd-bars {
+  display: grid;
+  gap: 8px;
+}
+.am-dd-bar {
+  display: grid;
+  grid-template-columns: minmax(80px, 160px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--am-fs-small);
+}
+.am-dd-bar-track {
+  height: 12px;
+  background: var(--fill);
+  border: 1px solid var(--line-2);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.am-dd-bar-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+/* Interactive states */
+[data-dd-node] { cursor: pointer; }
+[data-dd-node]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.am-dd .is-dimmed,
+.am-dd .is-step-dim { opacity: 0.28; }
+.am-dd .is-filtered { display: none; }
+.am-dd .is-active,
+.am-dd [data-dd-node][aria-pressed="true"],
+.am-dd [data-dd-detail].is-selected,
+.am-dd .is-step-active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.am-dd .am-dd-wires .is-active { stroke: var(--accent); stroke-width: 2; }
+
+@media (prefers-reduced-motion: reduce) {
+  .am-dd-node,
+  .am-dd-edge-label,
+  .am-dd-detail { transition: none; }
+}
+
+@media (max-width: 760px) {
+  .am-dd-quadrant { grid-template-columns: minmax(0, 1fr); }
+  .am-dd-bar { grid-template-columns: minmax(0, 1fr) auto; }
+  .am-dd-bar-track { grid-column: 1 / -1; }
+}
+
+@media print {
+  [data-dd-ui],
+  [data-dd-reset] { display: none !important; }
+  .am-dd .is-dimmed,
+  .am-dd .is-step-dim { opacity: 1 !important; }
+}

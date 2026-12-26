@@ -25,6 +25,7 @@ export const inlineAssets = {
         `export const DELTA_CSS = ${JSON.stringify(read('../src/themes/delta.css'))};`,
         `export const RTL_CSS = ${JSON.stringify(read('../src/themes/rtl.css'))};`,
         `export const CHART_CSS = ${JSON.stringify(read('../src/themes/chart.css'))};`,
+        `export const DD_CSS = ${JSON.stringify(read('../src/themes/diagram-design.css'))};`,
         `export const SUBTITLE_CSS = ${JSON.stringify(read('../src/themes/subtitle.css'))};`,
         `export const IMAGE_LIGHTBOX_CSS = ${JSON.stringify(read('../src/themes/image-lightbox.css'))};`,
         `export const MATH_CSS = ${JSON.stringify(composeMathCss(read('../src/themes/math.css')))};`,
