@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { Writable } from 'node:stream';
 import { renderDoc, RenderError, hasDiagramDesign } from '../src/render.js';
@@ -1255,4 +1255,67 @@ test('diagram select & ask: remark.js BLOCK and LIVE target nodes/details/cards 
   assert.equal(blockAt(toolbar), null, 'clicking toolbar returns null');
   assert.equal(blockAt(filterLabel), null, 'clicking filter label inside toolbar returns null');
   assert.equal(blockAt(filterText), null, 'clicking filter text inside toolbar returns null');
+});
+
+test('diagram docs: SKILL.md, references/diagram-design.md, references/codebase.md, and Antigravity rules prioritize embedded diagram-design HTML', () => {
+  const skillPath = new URL('../skills/answer-me-with-html/SKILL.md', import.meta.url);
+  const refPath = new URL('../skills/answer-me-with-html/references/diagram-design.md', import.meta.url);
+  const codebasePath = new URL('../skills/answer-me-with-html/references/codebase.md', import.meta.url);
+  const rulesPath = new URL('../plugins/antigravity/rules/AGENTS.md', import.meta.url);
+
+  assert.ok(existsSync(refPath), 'skills/answer-me-with-html/references/diagram-design.md must exist');
+
+  const skill = readFileSync(skillPath, 'utf8');
+  const ref = readFileSync(refPath, 'utf8');
+  const codebase = readFileSync(codebasePath, 'utf8');
+  const rules = readFileSync(rulesPath, 'utf8');
+
+  // SKILL.md prioritizes diagram-design interactive HTML inside ```diagram and removes the blanket ban on HTML.
+  assert.doesNotMatch(skill, /Do not hand-write HTML \/ CSS \/ SVG\./);
+  assert.match(skill, /diagram-design/);
+  assert.match(skill, /references\/diagram-design\.md/);
+  assert.match(skill, /vendor\/diagram-design\/GUIDE\.md/);
+  assert.match(skill, /```diagram/);
+  assert.match(skill, /<img>/);
+  assert.match(skill, /static SVG/i);
+  assert.match(skill, /standalone HTML/i);
+  assert.match(skill, /ask`?\s+cards|:::diagram.*ask|ask.*:::diagram/is);
+
+  // references/diagram-design.md documents workflow, .am-dd-*/data-dd-* grammar, and explicit overrides of vendored GUIDE.md.
+  assert.match(ref, /\$\{CLAUDE_SKILL_DIR\}\/vendor\/diagram-design\/GUIDE\.md/);
+  assert.match(ref, /\$\{CLAUDE_SKILL_DIR\}\/vendor\/diagram-design\/references\/visual-type-guide\.md/);
+  assert.match(ref, /\$\{CLAUDE_SKILL_DIR\}\/vendor\/diagram-design\/references\/semantic-patterns\.md/);
+  assert.match(ref, /```diagram/);
+  assert.match(ref, /\.am-dd-stage/);
+  assert.match(ref, /\.am-dd-node/);
+  assert.match(ref, /\.am-dd-details/);
+  assert.match(ref, /data-dd-explore/);
+  assert.match(ref, /data-dd-steps/);
+  assert.match(ref, /data-dd-tabs/);
+  assert.match(ref, /§0|section 0/i);
+  assert.match(ref, /<style>/);
+  assert.match(ref, /<script>/);
+  assert.match(ref, /<!doctype>/i);
+  assert.match(ref, /<html>/);
+  assert.match(ref, /Google Fonts/i);
+  assert.match(ref, /<img>/);
+  assert.match(ref, /bare `<svg>`|bare <svg>/i);
+  assert.match(ref, /example-\*\.html/);
+  assert.match(ref, /\bpython\b.*python3|python3.*\bpython\b/is);
+  assert.match(ref, /static SVG/i);
+  assert.match(ref, /standalone HTML/i);
+
+  // references/codebase.md prioritizes ```diagram for architecture/main-path/data-model unless steps code-line linking is needed.
+  assert.match(codebase, /```diagram/);
+  assert.match(codebase, /diagram-design/);
+  assert.match(codebase, /steps/);
+  assert.match(codebase, /code[- ]line|line-level/i);
+
+  // plugins/antigravity/rules/AGENTS.md enforces diagram-design priority and forbids <img> / static SVG / standalone HTML.
+  assert.match(rules, /diagram-design/);
+  assert.match(rules, /vendor\/diagram-design\/GUIDE\.md/);
+  assert.match(rules, /```diagram/);
+  assert.match(rules, /<img>/);
+  assert.match(rules, /static SVG/i);
+  assert.match(rules, /standalone HTML/i);
 });

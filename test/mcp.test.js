@@ -207,6 +207,12 @@ test('MCP resources and tools: exposes viewer resource, aux_pane am_render, and 
     assert.ok(instructions && instructions.includes('am_render'));
     assert.match(instructions, /am_wait_reply/);
     assert.match(instructions, /am_get_feedback/);
+    assert.match(instructions, /diagram-design/);
+    assert.match(instructions, /vendor\/diagram-design\/GUIDE\.md/);
+    assert.match(instructions, /```diagram/);
+    assert.match(instructions, /<img>/);
+    assert.match(instructions, /static SVG/i);
+    assert.match(instructions, /standalone HTML/i);
 
     const { tools } = await pair.client.listTools();
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));

@@ -64,6 +64,7 @@ const MCP_ROOTS_TIMEOUT_MS = 500;
 
 const SERVER_INSTRUCTIONS = [
   'Use am_render for rich multi-section explanations, flows, comparisons, or interactive ask decisions.',
+  'For diagrams and legends, prioritize diagram-design (vendor/diagram-design/GUIDE.md) via embedded interactive HTML inside ```diagram fences (.am-dd-* classes and data-dd-* attributes; see references/diagram-design.md). Never emit <img>, static SVG-only pictures, or external standalone HTML files; reserve am DSLs for steps code-line linking, explorer, +/-/~ deltas, chart numeric tables, am video, and compact :::flow/:::state/:::tree ask previews (:::diagram is forbidden in ask previews).',
   'In workspace mode, always pass short English session (once per topic, or omit to reuse the active session) and file slugs to am_render (even when the draft is in Chinese or non-ASCII), and pass project_dir when the MCP server was launched outside the active repository.',
   'When am_render opens a browser page (returns a brokerUrl without a native inline ui/message pane), share a brief summary with the clickable brokerUrl and call am_wait_reply({ page_id }) immediately unless open: false was requested.',
   'Whenever the user says they submitted browser feedback or asks if you received their reply, call am_get_feedback immediately to drain queued items.',

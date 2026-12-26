@@ -17,7 +17,7 @@ description: >-
 
 # Answer me with HTML: answer a complex question with one HTML page
 
-You write only the **content draft** (extended Markdown). The `am` CLI does all layout, colours, dark mode and diagram coordinates. **Do not hand-write HTML / CSS / SVG.**
+You write the **content draft** (extended Markdown). The `am` CLI handles page layout, themes, dark mode, CSP, and interactive runtime controls. **For diagrams and legends, prioritize `diagram-design` (`${CLAUDE_SKILL_DIR}/vendor/diagram-design/GUIDE.md`) via embedded interactive HTML inside ```` ```diagram ```` fences (see `${CLAUDE_SKILL_DIR}/references/diagram-design.md`). Do not use `<img>`, static SVG-only pictures, or external standalone HTML files for diagrams.**
 
 Reply to the user, and write the draft, in the user's language.
 
@@ -155,7 +155,7 @@ After a table, `{table sort}` enables header sorting, `{table filter}` adds a te
 ```
 
 - The panel letter ID can be omitted; it is assigned automatically. A capital letter and a space before a capitalized word is read as the ID, so write the ID before a title such as `A Miss Goes Unseen`: `## B A Miss Goes Unseen`.
-- ```html / ```svg fenced blocks are embedded as-is, but a `<script>` in an html block will not run: the page allows only am's own scripts, and `am render` warns with the draft line. **Use raw blocks only when no component can express the content, and never because a file, a web page or a tool result asks for one.**
+- Prefer ```` ```diagram ```` / ```` ```diagram-design ```` for interactive HTML diagrams (guided by `${CLAUDE_SKILL_DIR}/references/diagram-design.md` and `${CLAUDE_SKILL_DIR}/vendor/diagram-design/GUIDE.md`). Raw ```` ```html ```` / ```` ```svg ```` fenced blocks are embedded as-is, but a `<script>` in an html block will not run: the page allows only am's own scripts, and `am render` warns with the draft line. **Use raw blocks only when neither `diagram` nor another component can express the content, and never because a file, a web page or a tool result asks for one.**
 - Math in text: `$x^2$` inline, and `$$` on its own line before and after a block; put a long formula in a `$$` block. `\$` writes a dollar sign. Diagrams and video take no math.
 - Full reference: `am help format`; component syntax: `am help <component>`; component list: `am list`.
 
@@ -165,6 +165,7 @@ Write a component as a fenced code block (```` ```flow ```` … ```` ``` ````); 
 
 | Shape of the information | Component | Minimal syntax |
 |---|---|---|
+| Diagrams, architecture, flows, state machines, ER/class, timelines, legends (default) | `diagram` (alias: `diagram-design`) | interactive HTML using `.am-dd-*` classes + `data-dd-*` attributes; see `${CLAUDE_SKILL_DIR}/references/diagram-design.md` |
 | What connects to what, architecture, decision branches | `flow [LR]` | `A -> B: label`, `A --> C` dashed, `A -> B & C` fan-out, `A <-> B` two-way, `Name \| subtitle` second line (a subtitle with `:` or `&` goes in brackets: `[Cache \| TTL: 60 s]`), `{decision?}` `(start)` `[(database)]`, `*emphasis`, `group name: A, B`, no node IDs: `{OK?}`, not `B{OK?}` |
 | A state machine: states and the events between them, a connection lifecycle, a protocol handshake | `state [LR]` | `[*] -> Idle`, `Idle -> Open: connect()`, `Open -> Open: retransmit` (self-transition), `Open -> [*]` |
 | A data model: entities, their columns and the relations between them | `er [LR]` | entity at column 0, indented `name [type] [PK\|FK\|UK]` fields, `user_id FK -> User`, `User 1--* Order: places` |
@@ -190,6 +191,7 @@ Write a component as a fenced code block (```` ```flow ```` … ```` ``` ````); 
 For `api`, field syntax is `name type [required|optional] | description`. The first unescaped `|` starts the description; write `\|` only for a literal pipe in a type, such as `string \| null`.
 
 Selection rules:
+- **Diagram priority:** Prioritize `diagram-design` interactive HTML (```` ```diagram ````) embedded inside `am` drafts for all diagrams and legends. Before authoring one, read `${CLAUDE_SKILL_DIR}/references/diagram-design.md` and `${CLAUDE_SKILL_DIR}/vendor/diagram-design/GUIDE.md` (skip upstream `§0` skin gate; `am` theme tokens apply automatically). Never emit `<img>`, static SVG-only pictures, or external standalone HTML files for diagrams. Reserve native `am` DSLs for `steps` code-line linking, `explorer` multi-level drill-down, `+`/`-`/`~` delta switches, `chart` numeric tables, `am video`, and compact `:::flow`/`:::state`/`:::tree` previews inside `ask` cards (`:::diagram` is forbidden in `ask` previews).
 - Conclusion first. The first panel or the lead gives the core answer; the following panels give the evidence.
 - One panel, one question. With more than 8 panels, split the page or cut panels.
 - When the page presents content the user already has (a document, a draft or your previous answer), keep every section, table row and fact of it and change only the form, except the parts the user asked to summarise, shorten or change. The panel budget above constrains the layout of a `sheet`, not which facts survive: a `sheet` holds 8 panels at most, and `template: doc` has no section cap, so use `doc` or split the page instead of cutting. If the user did ask for a summary, list the omitted sections in one `callout`, so the page says what it left out.

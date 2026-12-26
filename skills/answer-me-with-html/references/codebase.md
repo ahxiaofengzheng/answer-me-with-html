@@ -30,9 +30,9 @@ Render from the repository root, so `src=` and the spans resolve against it.
 - **Frontmatter:** `commit:` set to `git rev-parse --short HEAD`, with `+dirty` appended when `git status --porcelain` prints anything. The page header shows it, so the reader knows which code the page describes.
 - The first paragraph, before any `##` heading: the answer in two or three sentences.
 - **Modules:** a `tree`, one line per module, `folder/ | job`.
-- **Main path:** a `flow` for how parts connect, or a `sequence` for calls between parts over time. Use the same names as the module tree.
-- **Key code:** code blocks with `src=` and `lines=` for the few spots the main path turns on; when the main path is a `flow`, a `state` or a `tree`, a `steps` block in its panel links one of them to it. `steps` does not link a `sequence` diagram: with one, keep the code and its citations and write no `steps` block.
+- **Main path:** prioritize a ```` ```diagram ```` interactive HTML diagram (following `${CLAUDE_SKILL_DIR}/references/diagram-design.md` and `${CLAUDE_SKILL_DIR}/vendor/diagram-design/GUIDE.md`) for how parts connect or call over time. Never emit `<img>`, static SVG-only pictures, or external standalone HTML files. Use `flow`, `state`, or `tree` only when `steps` line-level code linking or `+`/`-`/`~` structural delta switches are needed, or `sequence` when a compact message diagram fits best. Use the same names as the module tree.
+- **Key code:** code blocks with `src=` and `lines=` for the few spots the main path turns on; when the main path is a `flow`, a `state` or a `tree`, a `steps` block in its panel links one of them to it. `steps` does not link a `sequence` or `diagram` block: with one, keep the code and its citations and write no `steps` block.
 - **Module table:** module, its files, its job, what it depends on.
-- **Data model,** when the question is about data: an `er` or `class` diagram.
+- **Data model,** when the question is about data: prioritize a ```` ```diagram ```` interactive HTML diagram, or use `er` / `class` when `+`/`-`/`~` delta switches are needed.
 
 Order the panels by the question: "how does X work" leads with the main path; "how is this organized" leads with the modules.
