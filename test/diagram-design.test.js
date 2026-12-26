@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { Writable } from 'node:stream';
 import { renderDoc, RenderError, hasDiagramDesign } from '../src/render.js';
-import { DD_CSS } from '../src/assets.js';
+import * as assets from '../src/assets.js';
+const { DD_CSS } = assets;
 import { pageCss } from '../src/themes/index.js';
 import { typeScaleCss } from '../src/themes/type-scale.js';
 import { renderVideo } from '../src/video/render.js';
@@ -543,4 +545,458 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
   assert.equal(plotSvg.getAttribute('height'), '210');
   assert.equal(wiresSvg.getAttribute('width'), '600');
   assert.equal(wiresSvg.getAttribute('height'), '300');
+});
+
+function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionText = '', remarkOn = false } = {}) {
+  const matchSimple = (el, sel) => {
+    const s = sel.trim();
+    if (!s) return false;
+    if (s.includes(',')) return s.split(',').some((part) => matchSimple(el, part));
+    let rest = s;
+    const tagMatch = rest.match(/^[a-zA-Z][\w-]*/);
+    if (tagMatch) {
+      if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    const attrMatches = [...rest.matchAll(/\[([^\]=~|^$*]+)(?:="([^"]*)")?\]/g)];
+    for (const m of attrMatches) {
+      const name = m[1];
+      if (!el.hasAttribute(name)) return false;
+      if (m[2] !== undefined && el.getAttribute(name) !== m[2]) return false;
+    }
+    rest = rest.replace(/\[[^\]]+\]/g, '');
+    const classMatches = [...rest.matchAll(/\.([\w-]+)/g)];
+    for (const m of classMatches) {
+      if (!el.classList.contains(m[1])) return false;
+    }
+    rest = rest.replace(/\.[\w-]+/g, '');
+    return rest === '';
+  };
+
+  let doc;
+  const makeEl = (tag, attrs = {}, children = []) => {
+    const attrMap = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    let textContent = '';
+    const el = {
+      tagName: tag.toUpperCase(),
+      parentElement: null,
+      children: [],
+      hidden: false,
+      checked: false,
+      defaultChecked: undefined,
+      disabled: false,
+      value: '',
+      tabIndex: -1,
+      type: '',
+      focused: false,
+      get textContent() {
+        return textContent || el.children.map((c) => c.textContent).join('');
+      },
+      set textContent(v) {
+        textContent = String(v);
+      },
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (n, force) => {
+          const on = force === undefined ? !classes.has(n) : Boolean(force);
+          if (on) classes.add(n);
+          else classes.delete(n);
+          return on;
+        },
+        contains: (n) => classes.has(n),
+      },
+      hasAttribute: (k) => attrMap.has(k) || (k === 'hidden' && el.hidden),
+      getAttribute: (k) => {
+        if (k === 'hidden') return el.hidden ? '' : null;
+        return attrMap.has(k) ? attrMap.get(k) : null;
+      },
+      setAttribute: (k, v) => {
+        const s = String(v);
+        if (k === 'hidden') { el.hidden = true; attrMap.set(k, ''); return; }
+        if (k === 'class') { classes.clear(); s.split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); }
+        if (k === 'type') el.type = s;
+        if (k === 'value') el.value = s;
+        attrMap.set(k, s);
+      },
+      removeAttribute: (k) => {
+        if (k === 'hidden') el.hidden = false;
+        attrMap.delete(k);
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          n.parentElement = el;
+          el.children.push(n);
+        }
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      matches: (sel) => matchSimple(el, sel),
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (matchSimple(child, sel)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector: (sel) => el.querySelectorAll(sel)[0] ?? null,
+      addEventListener(type, fn, opts) {
+        const list = listeners.get(type) ?? [];
+        const entry = { fn, signal: opts?.signal };
+        if (opts?.signal) {
+          opts.signal.addEventListener('abort', () => {
+            const arr = listeners.get(type);
+            if (arr) listeners.set(type, arr.filter((x) => x !== entry));
+          }, { once: true });
+        }
+        list.push(entry);
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (arr) listeners.set(type, arr.filter((x) => x.fn !== fn));
+      },
+      dispatchEvent(rawEv) {
+        const ev = {
+          bubbles: true,
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this._stopped = true; },
+          ...rawEv,
+          target: rawEv.target ?? el,
+        };
+        let cur = el;
+        while (cur) {
+          ev.currentTarget = cur;
+          for (const entry of [...(cur._listeners?.get(ev.type) ?? [])]) {
+            if (!entry.signal?.aborted) entry.fn(ev);
+          }
+          if (!ev.bubbles || ev._stopped) break;
+          cur = cur.parentElement ?? (cur === doc.body ? doc : null);
+        }
+        return ev;
+      },
+      focus() {
+        el.focused = true;
+        el.dispatchEvent({ type: 'focus', bubbles: false });
+      },
+      blur() {
+        el.focused = false;
+        el.dispatchEvent({ type: 'blur', bubbles: false });
+      },
+      _listeners: listeners,
+    };
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'text') el.textContent = v;
+      else if (k === 'hidden') { el.hidden = Boolean(v); if (v) attrMap.set('hidden', ''); }
+      else if (k === 'checked') { el.checked = Boolean(v); el.defaultChecked = Boolean(v); }
+      else if (k === 'disabled') el.disabled = Boolean(v);
+      else el.setAttribute(k, v);
+    }
+    el.append(...children);
+    return el;
+  };
+
+  const body = makeEl('body');
+  const remarkBtn = makeEl('button', { class: remarkOn ? 'am-btn--remark is-on' : 'am-btn--remark' });
+  body.append(remarkBtn);
+  const docListeners = new Map();
+  doc = {
+    body,
+    _listeners: docListeners,
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    querySelector: (sel) => body.querySelector(sel),
+    addEventListener(type, fn, opts) {
+      const list = docListeners.get(type) ?? [];
+      list.push({ fn, signal: opts?.signal });
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (list) docListeners.set(type, list.filter((x) => x.fn !== fn));
+    },
+    dispatchEvent(rawEv) {
+      const ev = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...rawEv, target: rawEv.target ?? body };
+      for (const entry of [...(docListeners.get(ev.type) ?? [])]) {
+        if (!entry.signal?.aborted) entry.fn(ev);
+      }
+      return ev;
+    },
+  };
+
+  let nextTimer = 1;
+  const intervals = new Map();
+  const timeouts = new Map();
+  const state = { selectionText, remarkOn, reducedMotion, direction };
+  const setRemark = (on) => {
+    state.remarkOn = on;
+    remarkBtn.classList.toggle('is-on', on);
+  };
+  const win = {
+    document: doc,
+    getSelection: () => ({
+      isCollapsed: !state.selectionText,
+      toString: () => state.selectionText,
+    }),
+    matchMedia: (q) => ({ matches: q.includes('prefers-reduced-motion') ? state.reducedMotion : false }),
+    getComputedStyle: () => ({ direction: state.direction }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  const run = (code) => {
+    runInNewContext(code, {
+      window: win,
+      document: doc,
+      setTimeout: (fn) => { const id = nextTimer++; timeouts.set(id, fn); return id; },
+      clearTimeout: (id) => { timeouts.delete(id); },
+      setInterval: (fn) => { const id = nextTimer++; intervals.set(id, fn); return id; },
+      clearInterval: (id) => { intervals.delete(id); },
+    });
+  };
+  const tickIntervals = () => {
+    for (const fn of [...intervals.values()]) fn();
+  };
+
+  return { makeEl, body, doc, win, state, setRemark, run, intervals, timeouts, tickIntervals };
+}
+
+test('diagram runtime: rendered diagram page includes DD_JS and pins its hash in CSP; non-diagram omits DD_JS', () => {
+  assert.equal(typeof assets.DD_JS, 'string');
+  assert.ok(assets.DD_JS.length > 0, 'DD_JS is exported and non-empty');
+  assert.doesNotMatch(assets.DD_JS, /\bglobalThis\b/, 'DD_JS uses window/document/timers directly for mount scope isolation');
+  assert.doesNotMatch(assets.DD_JS, /<\/script/i, 'DD_JS never embeds a closing script tag');
+
+  const inlineAssetsSrc = readFileSync(new URL('../scripts/inline-assets.mjs', import.meta.url), 'utf8');
+  assert.match(inlineAssetsSrc, /export const DD_JS = \$\{JSON\.stringify\(read\('\.\.\/src\/runtime\/diagram-design\.js'\)\)\};/);
+
+  const { html } = renderDoc(['## A Diagram', '```diagram', VALID_BODY, '```'].join('\n'));
+  const script = html.match(/<script>([\s\S]*?)<\/script>\s*<\/body>/)?.[1] ?? '';
+  assert.ok(script.includes(assets.DD_JS), 'diagram page embeds DD_JS');
+
+  const policy = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]*)">/)?.[1] ?? '';
+  const digest = `'sha256-${createHash('sha256').update(script, 'utf8').digest('base64')}'`;
+  assert.ok(policy.includes(digest), 'CSP meta pins exact inline script hash including DD_JS');
+
+  const plain = renderDoc('## A Plain\nJust prose.\n').html;
+  const plainScript = plain.match(/<script>([\s\S]*?)<\/script>\s*<\/body>/)?.[1] ?? '';
+  assert.ok(!plainScript.includes(assets.DD_JS), 'non-diagram page omits DD_JS');
+});
+
+test('diagram runtime: explore mode handles filters, hover/focus preview, click pinning, selection/remark guards, and reset', () => {
+  const h = createDdHarness();
+  const status = h.makeEl('p', { class: 'am-dd-status', 'data-dd-status': '', text: 'Select a node' });
+  const syncCb = h.makeEl('input', { type: 'checkbox', 'data-dd-filter': 'sync', checked: true });
+  const asyncCb = h.makeEl('input', { type: 'checkbox', 'data-dd-filter': 'async', checked: true });
+  const resetBtn = h.makeEl('button', { type: 'button', 'data-dd-reset': '', text: 'Reset' });
+  const uiBar = h.makeEl('div', { class: 'am-dd-toolbar', 'data-dd-ui': '', hidden: true }, [syncCb, asyncCb, resetBtn]);
+
+  const edgeSync = h.makeEl('path', { 'data-dd-from': 'gw', 'data-dd-to': 'api', 'data-dd-kind': 'sync' });
+  const edgeAsync = h.makeEl('path', { 'data-dd-from': 'api', 'data-dd-to': 'q', 'data-dd-kind': 'async' });
+  const labelAsync = h.makeEl('span', { class: 'am-dd-edge-label', 'data-dd-from': 'api', 'data-dd-to': 'q', 'data-dd-kind': 'async', text: 'async' });
+  const nodeGw = h.makeEl('div', { class: 'am-dd-node', 'data-dd-node': 'gw', tabindex: '0' }, [h.makeEl('span', { class: 'am-dd-node-title', text: 'Gateway' })]);
+  const nodeApi = h.makeEl('div', { class: 'am-dd-node', 'data-dd-node': 'api', tabindex: '0' }, [h.makeEl('span', { class: 'am-dd-node-title', text: 'API' })]);
+  const nodeQ = h.makeEl('div', { class: 'am-dd-node', 'data-dd-node': 'q', tabindex: '0' }, [h.makeEl('span', { class: 'am-dd-node-title', text: 'Queue' })]);
+  const stage = h.makeEl('div', { class: 'am-dd-stage' }, [edgeSync, edgeAsync, labelAsync, nodeGw, nodeApi, nodeQ]);
+
+  const detailGw = h.makeEl('div', { class: 'am-dd-detail', 'data-dd-detail': 'gw', text: 'TLS edge' });
+  const detailApi = h.makeEl('div', { class: 'am-dd-detail', 'data-dd-detail': 'api', text: 'Router' });
+  const detailQ = h.makeEl('div', { class: 'am-dd-detail', 'data-dd-detail': 'q', text: 'Worker queue' });
+  const root = h.makeEl('div', { class: 'am-dd', 'data-dd-explore': '' }, [uiBar, status, stage, detailGw, detailApi, detailQ]);
+  h.body.append(root);
+
+  h.run(assets.DD_JS);
+
+  assert.equal(uiBar.hidden, false, '[data-dd-ui] is unhidden on load');
+
+  // Filter hides matching [data-dd-kind] elements.
+  asyncCb.checked = false;
+  asyncCb.dispatchEvent({ type: 'change' });
+  assert.equal(edgeAsync.classList.contains('is-filtered'), true);
+  assert.equal(labelAsync.classList.contains('is-filtered'), true);
+  assert.equal(edgeSync.classList.contains('is-filtered'), false);
+
+  // Touch pointerenter is ignored; mouse pointerenter previews connected nodes/edges.
+  nodeGw.dispatchEvent({ type: 'pointerenter', pointerType: 'touch' });
+  assert.equal(nodeQ.classList.contains('is-dimmed'), false);
+  nodeGw.dispatchEvent({ type: 'pointerenter', pointerType: 'mouse' });
+  assert.equal(nodeGw.classList.contains('is-dimmed'), false);
+  assert.equal(nodeApi.classList.contains('is-dimmed'), false);
+  assert.equal(nodeQ.classList.contains('is-dimmed'), true);
+  assert.equal(edgeSync.classList.contains('is-active'), true);
+  assert.equal(detailGw.classList.contains('is-selected'), true);
+  assert.equal(detailQ.classList.contains('is-dimmed'), true);
+  assert.match(status.textContent, /Gateway/);
+  nodeGw.dispatchEvent({ type: 'pointerleave', pointerType: 'mouse' });
+  assert.equal(nodeQ.classList.contains('is-dimmed'), false);
+  assert.equal(status.textContent, 'Select a node');
+
+  // Keyboard focus previews, blur clears.
+  nodeApi.focus();
+  assert.equal(detailApi.classList.contains('is-selected'), true);
+  assert.equal(nodeQ.classList.contains('is-dimmed'), true, 'filtered async edge does not pull Queue into API neighbors');
+  nodeApi.blur();
+  assert.equal(detailApi.classList.contains('is-selected'), false);
+
+  // Non-collapsed text selection and Remark mode block click pinning.
+  h.state.selectionText = 'Gateway';
+  nodeGw.dispatchEvent({ type: 'click' });
+  assert.equal(nodeGw.getAttribute('aria-pressed'), 'false');
+  h.state.selectionText = '';
+  h.setRemark(true);
+  nodeGw.dispatchEvent({ type: 'click' });
+  assert.equal(nodeGw.getAttribute('aria-pressed'), 'false');
+  h.setRemark(false);
+
+  // Click pins node; blank click resets; Enter pins; Escape resets.
+  nodeGw.dispatchEvent({ type: 'click' });
+  assert.equal(nodeGw.getAttribute('aria-pressed'), 'true');
+  assert.equal(detailGw.classList.contains('is-selected'), true);
+  assert.match(status.textContent, /Gateway.*pinned/i);
+  stage.dispatchEvent({ type: 'click' });
+  assert.equal(nodeGw.getAttribute('aria-pressed'), 'false');
+  assert.equal(status.textContent, 'Select a node');
+
+  const enterEv = nodeApi.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  assert.equal(enterEv.defaultPrevented, true);
+  assert.equal(nodeApi.getAttribute('aria-pressed'), 'true');
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: h.body });
+  assert.equal(nodeApi.getAttribute('aria-pressed'), 'false');
+
+  // Space pins; reset button clears selection and restores filter checkboxes.
+  const spaceEv = nodeGw.dispatchEvent({ type: 'keydown', key: ' ' });
+  assert.equal(spaceEv.defaultPrevented, true);
+  assert.equal(nodeGw.getAttribute('aria-pressed'), 'true');
+  resetBtn.dispatchEvent({ type: 'click' });
+  assert.equal(nodeGw.getAttribute('aria-pressed'), 'false');
+  assert.equal(asyncCb.checked, true);
+  assert.equal(edgeAsync.classList.contains('is-filtered'), false);
+});
+
+test('diagram runtime: steps mode keeps all visible on load, navigates, clears play interval, and honors reduced motion', () => {
+  const h = createDdHarness({ reducedMotion: false });
+  const prevBtn = h.makeEl('button', { type: 'button', 'data-dd-step-action': 'prev', text: 'Prev' });
+  const nextBtn = h.makeEl('button', { type: 'button', 'data-dd-step-action': 'next', text: 'Next' });
+  const playBtn = h.makeEl('button', { type: 'button', 'data-dd-step-action': 'play', text: 'Play' });
+  const resetBtn = h.makeEl('button', { type: 'button', 'data-dd-step-action': 'reset', text: 'Reset' });
+  const status = h.makeEl('span', { 'data-dd-step-status': '', text: 'All steps' });
+  const note = h.makeEl('div', { 'data-dd-step-note': '', hidden: true });
+  const ui = h.makeEl('div', { 'data-dd-ui': '', hidden: true }, [prevBtn, nextBtn, playBtn, resetBtn, status]);
+  const s1 = h.makeEl('div', { class: 'am-dd-node', 'data-dd-step': '1', 'data-dd-note': 'First hop', text: 'One' });
+  const s2 = h.makeEl('div', { class: 'am-dd-node', 'data-dd-step': '2', 'data-dd-note': 'Second hop', text: 'Two' });
+  const root = h.makeEl('div', { class: 'am-dd', 'data-dd-steps': '' }, [ui, s1, s2, note]);
+  h.body.append(root);
+
+  h.run(assets.DD_JS);
+
+  assert.equal(ui.hidden, false);
+  assert.equal(s1.classList.contains('is-step-dim'), false, 'all steps start visible');
+  assert.equal(s2.classList.contains('is-step-dim'), false, 'all steps start visible');
+  assert.equal(status.textContent, 'All steps');
+
+  nextBtn.dispatchEvent({ type: 'click' });
+  assert.equal(s1.classList.contains('is-step-active'), true);
+  assert.equal(s2.classList.contains('is-step-dim'), true);
+  assert.equal(note.textContent, 'First hop');
+  assert.equal(note.hidden, false);
+  assert.equal(status.textContent, 'Step 1 of 2');
+
+  nextBtn.dispatchEvent({ type: 'click' });
+  assert.equal(s2.classList.contains('is-step-active'), true);
+  assert.equal(s1.classList.contains('is-step-dim'), true);
+  assert.equal(note.textContent, 'Second hop');
+
+  prevBtn.dispatchEvent({ type: 'click' });
+  assert.equal(s1.classList.contains('is-step-active'), true);
+
+  // Keyboard ArrowRight / Escape
+  s1.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+  assert.equal(s2.classList.contains('is-step-active'), true);
+  s2.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(s1.classList.contains('is-step-dim'), false);
+  assert.equal(s2.classList.contains('is-step-dim'), false);
+  assert.equal(status.textContent, 'All steps');
+
+  // Play starts interval, stops automatically at the end, and clears on manual step/reset.
+  playBtn.dispatchEvent({ type: 'click' });
+  assert.equal(h.intervals.size, 1);
+  assert.equal(s1.classList.contains('is-step-active'), true);
+  h.tickIntervals();
+  assert.equal(s2.classList.contains('is-step-active'), true);
+  assert.equal(h.intervals.size, 0, 'play stops when reaching final step');
+
+  playBtn.dispatchEvent({ type: 'click' });
+  assert.equal(h.intervals.size, 1);
+  nextBtn.dispatchEvent({ type: 'click' });
+  assert.equal(h.intervals.size, 0, 'manual step stops play');
+
+  playBtn.dispatchEvent({ type: 'click' });
+  assert.equal(h.intervals.size, 1);
+  resetBtn.dispatchEvent({ type: 'click' });
+  assert.equal(h.intervals.size, 0, 'reset stops play');
+  assert.equal(s1.classList.contains('is-step-dim'), false);
+
+  // Reduced motion disables play timer creation.
+  const rm = createDdHarness({ reducedMotion: true });
+  const rmPlay = rm.makeEl('button', { type: 'button', 'data-dd-step-action': 'play', text: 'Play' });
+  const rmS1 = rm.makeEl('div', { 'data-dd-step': '1', text: 'One' });
+  const rmS2 = rm.makeEl('div', { 'data-dd-step': '2', text: 'Two' });
+  rm.body.append(rm.makeEl('div', { class: 'am-dd', 'data-dd-steps': '' }, [rmPlay, rmS1, rmS2]));
+  rm.run(assets.DD_JS);
+  assert.equal(rmPlay.disabled, true);
+  rmPlay.dispatchEvent({ type: 'click' });
+  assert.equal(rm.intervals.size, 0);
+});
+
+test('diagram runtime: tabs mode toggles aria-selected, hidden panels, and supports ArrowLeft/ArrowRight', () => {
+  const h = createDdHarness();
+  const tabA = h.makeEl('button', { type: 'button', role: 'tab', 'data-dd-tab': 'a', 'aria-selected': 'true', text: 'Overview' });
+  const tabB = h.makeEl('button', { type: 'button', role: 'tab', 'data-dd-tab': 'b', 'aria-selected': 'false', text: 'Details' });
+  const tablist = h.makeEl('div', { class: 'am-dd-tabs', role: 'tablist', 'data-dd-tabs': '' }, [tabA, tabB]);
+  const panelA = h.makeEl('div', { class: 'am-dd-tab-panel', 'data-dd-tab-panel': 'a', text: 'Panel A' });
+  const panelB = h.makeEl('div', { class: 'am-dd-tab-panel', 'data-dd-tab-panel': 'b', hidden: true, text: 'Panel B' });
+  h.body.append(h.makeEl('div', { class: 'am-dd' }, [tablist, panelA, panelB]));
+
+  h.run(assets.DD_JS);
+
+  assert.equal(tabA.getAttribute('aria-selected'), 'true');
+  assert.equal(tabB.getAttribute('aria-selected'), 'false');
+  assert.equal(panelA.hidden, false);
+  assert.equal(panelB.hidden, true);
+
+  tabB.dispatchEvent({ type: 'click' });
+  assert.equal(tabA.getAttribute('aria-selected'), 'false');
+  assert.equal(tabB.getAttribute('aria-selected'), 'true');
+  assert.equal(panelA.hidden, true);
+  assert.equal(panelB.hidden, false);
+
+  tabB.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+  assert.equal(tabA.getAttribute('aria-selected'), 'true');
+  assert.equal(tabA.focused, true);
+  assert.equal(panelA.hidden, false);
+  assert.equal(panelB.hidden, true);
+
+  tabA.dispatchEvent({ type: 'keydown', key: 'ArrowLeft' });
+  assert.equal(tabB.getAttribute('aria-selected'), 'true');
+  assert.equal(panelB.hidden, false);
 });

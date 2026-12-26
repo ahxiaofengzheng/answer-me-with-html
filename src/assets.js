@@ -19,6 +19,7 @@ export const DELTA_CSS = read('./themes/delta.css');
 export const RTL_CSS = read('./themes/rtl.css');
 export const CHART_CSS = read('./themes/chart.css');
 export const DD_CSS = read('./themes/diagram-design.css');
+export const DD_JS = read('./runtime/diagram-design.js');
 export const SUBTITLE_CSS = read('./themes/subtitle.css');
 export const IMAGE_LIGHTBOX_CSS = read('./themes/image-lightbox.css');
 export const MATH_CSS = composeMathCss(read('./themes/math.css'));

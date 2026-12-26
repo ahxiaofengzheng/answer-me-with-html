@@ -13,6 +13,7 @@ function runtimeModuleSource() {
   const tableJs = readRuntime('table.js');
   const deltaJs = readRuntime('delta.js');
   const stepsJs = readRuntime('steps.js');
+  const diagramDesignJs = readRuntime('diagram-design.js');
   const imageJs = readRuntime('image-lightbox.js');
   const updateJs = readRuntime('update.js');
   return `export function runPageRuntime(scope, features) {
@@ -42,6 +43,9 @@ ${deltaJs}
   }
   if (features.steps) {
 ${stepsJs}
+  }
+  if (features.diagramDesign) {
+${diagramDesignJs}
   }
   if (features.explorer) {
 ${explorerJs}

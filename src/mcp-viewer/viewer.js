@@ -171,6 +171,7 @@ function mountPage(payload) {
     table: Boolean(mount.querySelector('table[data-am-table]')),
     delta: Boolean(mount.querySelector('.am-delta-bar')),
     steps: Boolean(mount.querySelector('.am-steps')),
+    diagramDesign: Boolean(mount.querySelector('.am-dd')),
     explorer: Boolean(mount.querySelector('main.am-doc.am-explorer')),
     image: Boolean(mount.querySelector('.am-md img, .am-intro img, .am-panel-body img[src]')),
     update: Boolean(mount.querySelector('[data-am="update"]')),

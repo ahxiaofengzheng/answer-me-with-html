@@ -538,3 +538,296 @@ test('viewer.js: empty-state picker displays workspaceName metadata and propagat
     arguments: { pageId, filePath },
   });
 });
+
+test('viewer bundle: gates diagram-design runtime on features.diagramDesign and viewer.js detects .am-dd', async () => {
+  const html = await buildViewerHtml({ minify: false });
+  assert.match(html, /if\s*\(\s*features\.diagramDesign\s*\)\s*\{/, 'runPageRuntime guards diagram-design behind features.diagramDesign');
+  assert.match(html, /data-dd-explore/, 'bundled viewer includes diagram-design runtime');
+
+  const viewerCode = readFileSync(`${ROOT}/src/mcp-viewer/viewer.js`, 'utf8');
+  assert.match(viewerCode, /diagramDesign:\s*Boolean\(mount\.querySelector\(['"]\.am-dd['"]\)\)/);
+});
+
+test('viewer bundle: diagram-design runs via createMountScope and scope.dispose() cleans up listeners and timers', async () => {
+  const html = await buildViewerHtml({ minify: false });
+  const scriptMatch = html.match(/<script>([\s\S]*)<\/script>\s*<\/body>/i);
+  assert.ok(scriptMatch, 'bundled viewer script block present');
+
+  const listeners = [];
+  const intervals = new Map();
+  let nextInterval = 1;
+  let clearedIntervals = 0;
+
+  const makeEl = (tag, attrs = {}, children = []) => {
+    const attrMap = new Map();
+    const classes = new Set();
+    const elListeners = new Map();
+    let textContent = '';
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: attrs.id ?? '',
+      hidden: Boolean(attrs.hidden),
+      disabled: false,
+      className: '',
+      type: attrs.type ?? '',
+      value: '',
+      tabIndex: -1,
+      style: { cssText: '', height: '', setProperty() {}, removeProperty() {}, getPropertyValue: () => '' },
+      attributes: [],
+      parentElement: null,
+      children: [],
+      get childNodes() { return el.children; },
+      get textContent() { return textContent || el.children.map((c) => c.textContent).join(''); },
+      set textContent(v) { textContent = String(v); },
+      classList: {
+        add: (...n) => n.forEach((c) => classes.add(c)),
+        remove: (...n) => n.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c);
+          else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c),
+      },
+      hasAttribute: (k) => attrMap.has(k) || (k === 'hidden' && el.hidden),
+      getAttribute: (k) => (k === 'hidden' ? (el.hidden ? '' : null) : (attrMap.get(k) ?? null)),
+      setAttribute: (k, v) => {
+        const s = String(v);
+        if (k === 'hidden') { el.hidden = true; attrMap.set(k, ''); return; }
+        if (k === 'class') { classes.clear(); s.split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); }
+        if (k === 'id') el.id = s;
+        attrMap.set(k, s);
+      },
+      removeAttribute: (k) => {
+        if (k === 'hidden') el.hidden = false;
+        attrMap.delete(k);
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          n.parentElement = el;
+          el.children.push(n);
+        }
+      },
+      appendChild(n) { el.append(n); return n; },
+      replaceChildren(...nodes) { el.children.length = 0; el.append(...nodes); },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      getBoundingClientRect: () => ({ width: 800, height: 600 }),
+      matches(sel) {
+        return sel.split(',').some((part) => {
+          const s = part.trim();
+          if (!s) return false;
+          let rest = s;
+          const tm = rest.match(/^[a-zA-Z][\w-]*/);
+          if (tm) {
+            if (el.tagName !== tm[0].toUpperCase()) return false;
+            rest = rest.slice(tm[0].length);
+          }
+          for (const m of rest.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)) {
+            if (!el.hasAttribute(m[1])) return false;
+            if (m[2] !== undefined && el.getAttribute(m[1]) !== m[2]) return false;
+          }
+          rest = rest.replace(/\[[^\]]+\]/g, '');
+          for (const m of rest.matchAll(/\.([\w-]+)/g)) {
+            if (!el.classList.contains(m[1])) return false;
+          }
+          rest = rest.replace(/\.[\w-]+/g, '');
+          return rest === '';
+        });
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const c of node.children) {
+            if (c.matches(sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector: (sel) => el.querySelectorAll(sel)[0] ?? null,
+      addEventListener(type, fn, opts) {
+        const rec = { el, type, fn, signal: opts?.signal };
+        listeners.push(rec);
+        const arr = elListeners.get(type) ?? [];
+        arr.push(rec);
+        elListeners.set(type, arr);
+      },
+      removeEventListener(type, fn) {
+        const arr = elListeners.get(type);
+        if (arr) elListeners.set(type, arr.filter((r) => r.fn !== fn));
+      },
+      dispatchEvent(ev) {
+        let cur = el;
+        while (cur) {
+          for (const rec of [...(cur._listeners?.get(ev.type) ?? [])]) {
+            if (!rec.signal?.aborted) rec.fn({ preventDefault() {}, target: el, currentTarget: cur, ...ev });
+          }
+          cur = cur.parentElement;
+        }
+      },
+      _listeners: elListeners,
+    };
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'text') el.textContent = v;
+      else if (k === 'hidden') { el.hidden = Boolean(v); if (v) attrMap.set('hidden', ''); }
+      else el.setAttribute(k, v);
+    }
+    el.append(...children);
+    return el;
+  };
+
+  const playBtn = makeEl('button', { type: 'button', 'data-dd-step-action': 'play', text: 'Play' });
+  const uiBar = makeEl('div', { 'data-dd-ui': '', hidden: true }, [playBtn]);
+  const s1 = makeEl('div', { class: 'am-dd-node', 'data-dd-step': '1', text: 'One' });
+  const s2 = makeEl('div', { class: 'am-dd-node', 'data-dd-step': '2', text: 'Two' });
+  const dd = makeEl('div', { class: 'am-dd', 'data-dd-steps': '' }, [uiBar, s1, s2]);
+  const main = makeEl('main', {}, [dd]);
+
+  const elements = {
+    'am-mount': makeEl('div', { id: 'am-mount' }),
+    'am-page-style': makeEl('style', { id: 'am-page-style' }),
+    'am-viewer-status': makeEl('div', { id: 'am-viewer-status' }),
+    'am-viewer-empty': makeEl('div', { id: 'am-viewer-empty' }),
+  };
+  const docEl = makeEl('html');
+  const body = makeEl('body');
+  const doc = {
+    title: 'Viewer',
+    documentElement: docEl,
+    head: makeEl('head'),
+    body,
+    getElementById: (id) => elements[id] ?? null,
+    createElement: (tag) => makeEl(tag),
+    importNode: (node) => node,
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    querySelector: (sel) => body.querySelector(sel),
+    addEventListener(type, fn, opts) { body.addEventListener(type, fn, opts); },
+  };
+  body.append(elements['am-mount']);
+
+  let initializedDone;
+  const ready = new Promise((res) => { initializedDone = res; });
+  const winListeners = {};
+  const win = {
+    document: doc,
+    innerWidth: 800,
+    getSelection: () => ({ isCollapsed: true, toString: () => '' }),
+    matchMedia: () => ({ matches: false }),
+    getComputedStyle: () => ({ direction: 'ltr' }),
+    addEventListener(type, fn) { (winListeners[type] ??= []).push(fn); },
+    removeEventListener(type, fn) {
+      if (winListeners[type]) winListeners[type] = winListeners[type].filter((f) => f !== fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(winListeners[ev.type] ?? [])]) fn(ev);
+    },
+    parent: {
+      postMessage(msg) {
+        const emit = (payload) => {
+          queueMicrotask(() => {
+            for (const fn of [...(winListeners.message ?? [])]) fn({ data: payload, source: win.parent });
+          });
+        };
+        if (msg?.method === 'ui/initialize') {
+          emit({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: '2026-01-26',
+              hostInfo: { name: 'test-host', version: '1.0.0' },
+              hostCapabilities: { message: { text: {} } },
+              hostContext: {},
+            },
+          });
+        } else if (msg?.method === 'ui/notifications/initialized') {
+          initializedDone();
+        }
+      },
+    },
+  };
+  win.window = win;
+
+  class FakeDOMParser {
+    parseFromString() {
+      return {
+        documentElement: { attributes: [{ name: 'data-mode', value: 'light' }] },
+        head: { querySelectorAll: () => [] },
+        body: { childNodes: [main] },
+        title: 'DD Viewer Page',
+      };
+    }
+  }
+  class FakeObserver { observe() {} disconnect() {} }
+
+  runInNewContext(scriptMatch[1], {
+    window: win,
+    document: doc,
+    DOMParser: FakeDOMParser,
+    ResizeObserver: FakeObserver,
+    MutationObserver: FakeObserver,
+    IntersectionObserver: FakeObserver,
+    AbortController,
+    AbortSignal,
+    Proxy,
+    structuredClone,
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn) => { const id = nextInterval++; intervals.set(id, fn); return id; },
+    clearInterval: (id) => { if (intervals.delete(id)) clearedIntervals += 1; },
+    requestAnimationFrame: (fn) => setTimeout(() => fn(0), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    console: { ...console, debug() {} },
+    navigator: {},
+    URL,
+  });
+
+  await Promise.race([
+    ready,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('viewer initialize timeout')), 2000)),
+  ]);
+
+  const sendToolResult = async (structuredContent) => {
+    for (const fn of [...(winListeners.message ?? [])]) {
+      fn({
+        data: {
+          jsonrpc: '2.0',
+          method: 'ui/notifications/tool-result',
+          params: { content: [], structuredContent },
+        },
+        source: win.parent,
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  };
+
+  await sendToolResult({ pageId: 'dd-1', title: 'DD Viewer Page', html: '<!doctype html><html></html>', state: {} });
+  assert.equal(uiBar.hidden, false, 'viewer detected .am-dd and ran diagram-design runtime');
+
+  playBtn.dispatchEvent({ type: 'click' });
+  assert.equal(intervals.size, 1, 'step play started a scoped interval');
+  const trackedDocListeners = listeners.filter((l) => l.el === body && l.signal instanceof AbortSignal);
+  assert.ok(trackedDocListeners.length > 0, 'diagram-design listeners are tracked by mount scope AbortSignal');
+
+  // Sending empty tool result triggers activeScope.dispose().
+  await sendToolResult({ empty: true, recentPages: [] });
+  assert.equal(intervals.size, 0, 'dispose cleared active step-play interval');
+  assert.equal(clearedIntervals, 1);
+  assert.ok(trackedDocListeners.every((l) => l.signal.aborted), 'dispose aborted all scoped document listeners');
+});
