@@ -180,6 +180,7 @@ test('diagram: guardrails reject forbidden markup and attributes with exact line
     { name: 'remote href', body: '<div class="am-dd-node"><a href="http://example.com">Docs</a></div>', line: 3 },
     { name: 'protocol-relative URL', body: '<div class="am-dd-node"><a href="//cdn.example.com/a">CDN</a></div>', line: 3 },
     { name: 'remote url() in style', body: '<div class="am-dd-node" style="background: url(http://example.com/bg.png)">A</div>', line: 3 },
+    { name: 'entity-encoded url() in style', body: '<div class="am-dd-node" style="background: &#117;rl(https://example.com/a.png)">A</div>', line: 3 },
     { name: 'img png', body: '<div class="am-dd-node">A<img src="shot.png"></div>', line: 3 },
     { name: 'img svg', body: '<div class="am-dd-node">A\n<img src="diagram.svg"></div>', line: 4 },
     { name: 'img data svg', body: '<div class="am-dd-node"><img src="data:image/svg+xml,<svg/>"></div>', line: 3 },
@@ -191,6 +192,8 @@ test('diagram: guardrails reject forbidden markup and attributes with exact line
     { name: 'bare svg', body: '<svg viewBox="0 0 100 40"><rect width="100" height="40"/></svg>', line: 3 },
     { name: 'empty wrapper around aria-hidden svg', body: '<div><svg aria-hidden="true"><path d="M0 0 L10 10"/></svg></div>', line: 3 },
     { name: 'non-aria-hidden svg missing companion node/detail', body: '<div class="am-dd-plot"><svg viewBox="0 0 100 40"><rect width="10" height="10"/></svg><p>Caption</p></div>', line: 3 },
+    { name: 'svg with data-dd-node missing companion html', body: '<svg data-dd-node="a"><rect/></svg><p>Caption</p>', line: 3 },
+    { name: 'svg with am-dd-node class missing companion html', body: '<svg class="am-dd-node"><rect/></svg><p>Caption</p>', line: 3 },
   ];
 
   for (const tc of cases) {
@@ -330,4 +333,34 @@ test('diagram: leaves RAW_LANGS html and svg untouched', () => {
   assert.ok(html.includes('<host onclick="x()"><script>1</script></host>'));
   assert.ok(html.includes('<svg><rect width="10" height="10"/></svg>'));
   assert.equal(stats.htmlWarnings.length, 1);
+});
+
+test('render: ask option previews preserve monotonic unique uid() values across siblings and later components', () => {
+  const draft = [
+    '## A Choice',
+    '```ask',
+    'Pick a topology?',
+    '* Linear',
+    '  :::flow',
+    '  A -> B',
+    '  :::',
+    '- Branch',
+    '  :::flow',
+    '  A -> C',
+    '  :::',
+    '```',
+    '## B Follow-up',
+    '```diagram',
+    '<div class="am-dd-node" data-dd-node="end">End</div>',
+    '```',
+  ].join('\n');
+
+  const { html } = renderDoc(draft);
+  const askName = html.match(/<fieldset class="am-ask" data-ask="(am\d+)"/)?.[1];
+  const previewIds = [...html.matchAll(/<div class="am-ask-preview">[\s\S]*?<marker id="(am\d+)-arrow"/g)].map((m) => m[1]);
+  const diagramId = html.match(/<div class="am-dd" id="(am\d+)"/)?.[1];
+
+  assert.equal(previewIds.length, 2);
+  const all = [askName, ...previewIds, diagramId];
+  assert.deepEqual(all, ['am1', 'am2', 'am3', 'am4']);
 });

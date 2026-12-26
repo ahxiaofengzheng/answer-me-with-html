@@ -204,7 +204,15 @@ function renderFence(block, ctx) {
     const html = comp.render(text, {
       args, uid: () => `am${++ctx.seq}`, ui: ctx.ui, dir: ctx.dir ?? 'ltr', video: ctx.video, warn, line,
       inAskPreview: Boolean(ctx.inAskPreview),
-      render: (blocks, extra) => renderBlocks(blocks, extra ? { ...ctx, ...extra } : ctx), link: block.link,
+      render: (blocks, extra) => {
+        if (!extra) return renderBlocks(blocks, ctx);
+        const next = { ...ctx, ...extra };
+        try {
+          return renderBlocks(blocks, next);
+        } finally {
+          ctx.seq = next.seq;
+        }
+      }, link: block.link,
     });
     // A component's own svg is measured in viewBox units at fixed text sizes, so the whole box takes the factor. Raw svg / html blocks
     // bypass this function, and a video never scales. A component that renders nested blocks scales each one itself, so its output

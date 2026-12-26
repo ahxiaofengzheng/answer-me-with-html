@@ -73,7 +73,8 @@ function checkUrlAttr(attrName, value, line) {
 }
 
 function checkUrlFunctions(attrName, value, line) {
-  for (const m of value.matchAll(URL_FUNC_RE)) {
+  const decoded = decodeEntities(value);
+  for (const m of decoded.matchAll(URL_FUNC_RE)) {
     const issue = urlProblem(m[2]);
     if (issue) throw new ComponentError(`diagram: url() in ${attrName} rejected because ${issue}`, line);
   }
@@ -154,7 +155,7 @@ export function validateDiagramHtml(source) {
       checkUrlFunctions(attrName, val, attrLine);
 
       if (attrName === 'aria-hidden' && val.trim().toLowerCase() === 'true') ariaHidden = true;
-      if (svgDepth === 0) {
+      if (svgDepth === 0 && tag !== 'svg') {
         if (attrName === 'data-dd-node' || attrName === 'data-dd-detail') hasCompanion = true;
         if (attrName === 'class' && classTokens(val).some((c) => COMPANION_CLASSES.has(c))) hasCompanion = true;
       }
