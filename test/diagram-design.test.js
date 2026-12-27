@@ -441,8 +441,33 @@ test('diagram css: pages with diagram include theme-mapped DD_CSS, interactive s
   assert.match(printBlock, /\.am-dd,\s*\.am-dd-plot\s*\{[^}]*overflow:\s*visible\s*!important;[^}]*overflow-x:\s*visible\s*!important;/);
   assert.match(printBlock, /\.am-dd\s+\.is-dimmed[\s\S]*\.am-dd\s+\.is-step-dim\s*\{[^}]*opacity:\s*1\s*!important;[^}]*transition:\s*none\s*!important;/);
 
-  assert.match(DD_CSS, /\.am-dd\s+\.is-active:not\(\.am-mark\),\s*\.am-dd\s+\[data-dd-node\]\[aria-pressed="true"\]:not\(\.am-mark\),\s*\.am-dd\s+\[data-dd-detail\]\.is-selected:not\(\.am-mark\),\s*\.am-dd\s+\.is-step-active:not\(\.am-mark\)\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*background:\s*var\(--accent-bg\);/);
-  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+\.is-active\s*\{[^}]*--edge-color:\s*var\(--accent\)/);
+  assert.match(DD_CSS, /\.am-dd\.am-more-left,\s*\.am-dd\.am-more-right\s*\{\s*mask-image:\s*none;\s*\}/, 'DD_CSS defensively disables scroll fade mask on .am-dd');
+  assert.match(
+    DD_CSS,
+    /\.am-dd-node--accent\s*\{[^}]*border-color:\s*var\(--line\);[^}]*border-inline-start:\s*3px solid var\(--accent\);[^}]*padding-inline-start:\s*10px;[^}]*background:\s*var\(--paper\);/,
+    'idle .am-dd-node--accent uses left accent stripe on neutral --paper instead of --accent-bg',
+  );
+  assert.doesNotMatch(
+    DD_CSS,
+    /\.am-dd-node--accent\s*\{[^}]*background:\s*var\(--accent-bg\);/,
+    'idle .am-dd-node--accent must not fill with --accent-bg',
+  );
+
+  assert.match(DD_CSS, /\.am-dd\s+\.is-active:not\(\.am-mark\),\s*\.am-dd\s+\[data-dd-node\]\[aria-pressed="true"\]:not\(\.am-mark\),\s*\.am-dd\s+\[data-dd-detail\]\.is-selected:not\(\.am-mark\),\s*\.am-dd\s+\.is-step-active:not\(\.am-mark\)\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*background:\s*var\(--accent-bg\);[^}]*outline:\s*[^;]+;[^}]*outline-offset:\s*-2px;/);
+  assert.match(
+    DD_CSS,
+    /\.am-dd\s+\[data-dd-node\]\[aria-pressed="true"\]:not\(\.am-mark\),\s*\.am-dd\s+\.is-step-active:not\(\.am-mark\)\s*\{[^}]*outline:\s*2px solid var\(--accent\);/,
+    'pinned and step-active states get full var(--accent) outline',
+  );
+  const pinnedRuleIdx = DD_CSS.indexOf('.am-dd [data-dd-node][aria-pressed="true"]:not(.am-mark),\n.am-dd .is-step-active:not(.am-mark)');
+  const focusRuleMatch = DD_CSS.match(/\[data-dd-node\]:focus-visible,\s*\.am-dd\s+\[data-dd-node\]:focus-visible,\s*\.am-dd\s+\[data-dd-node\]\[aria-pressed="true"\]:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\);[^}]*outline-offset:\s*2px;/);
+  assert.ok(pinnedRuleIdx > 0 && focusRuleMatch && focusRuleMatch.index > pinnedRuleIdx, '[data-dd-node]:focus-visible follows active/pinned rules with parity specificity and 2px offset');
+  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+\.is-active\s*\{[^}]*--edge-color:\s*var\(--accent\);\s*outline:\s*none;/);
+  assert.match(
+    DD_CSS,
+    /\.am-dd\s+\.am-dd-wires\s+\.is-step-active,\s*\.am-dd\s+\.am-dd-plot\s+svg\s+:is\(\.is-active,\s*\.is-step-active\)\s*\{\s*outline:\s*none;\s*\}/,
+    'active and step-active SVG elements inside .am-dd-wires and .am-dd-plot clear outline',
+  );
   assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(:is\(path,\s*line,\s*polyline\)\.is-active,\s*g\.is-active\s+:is\(path,\s*line,\s*polyline\):not\(marker\s+\*\)\)\s*\{[^}]*stroke:\s*var\(--accent\)[^}]*stroke-width:\s*2/);
   assert.doesNotMatch(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(\.is-active,/);
   assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(g\.is-active polygon,\s*polygon\.is-active,\s*marker\.is-active\s+:is\(path,\s*polygon\)\)\s*\{[^}]*fill:\s*var\(--accent\)/);
@@ -484,6 +509,7 @@ test('diagram css: inline-assets bundles DD_CSS and export hides [data-dd-ui]/[d
   assert.ok(chromeCss.includes('[data-dd-ui]:not(.am-dd)'), 'CHROME_CSS hides child [data-dd-ui] without hiding root .am-dd[data-dd-ui]');
   assert.ok(chromeCss.includes('[data-dd-reset]'), 'CHROME_CSS hides [data-dd-reset]');
   assert.match(chromeCss, /\.am-dd,\s*\.am-dd-plot\s*\{\s*overflow:\s*visible\s*!important;\s*overflow-x:\s*visible\s*!important;\s*\}/);
+  assert.match(chromeCss, /\.am-more-left,\s*\.am-more-right\s*\{\s*mask-image:\s*none\s*!important;\s*\}/);
   assert.match(chromeCss, /\.am-dd\s+\.is-dimmed,\s*\.am-dd\s+\.is-step-dim\s*\{\s*opacity:\s*1\s*!important;\s*transition:\s*none\s*!important;\s*\}/);
 
   const exportMenuSrc = readFileSync(new URL('../src/runtime/export-menu.js', import.meta.url), 'utf8');
@@ -491,6 +517,7 @@ test('diagram css: inline-assets bundles DD_CSS and export hides [data-dd-ui]/[d
   assert.ok(menuChrome.includes('[data-dd-ui]:not(.am-dd)'), 'export-menu CHROME removes child [data-dd-ui] without removing root .am-dd[data-dd-ui]');
   assert.ok(menuChrome.includes('[data-dd-reset]'), 'export-menu CHROME removes [data-dd-reset]');
   assert.match(exportMenuSrc, /clone\.querySelectorAll\('[^']*\.am-dd,\s*\.am-dd-plot[^']*'\)/, 'export-menu resets both .am-dd and .am-dd-plot overflow');
+  assert.match(exportMenuSrc, /scroller\.style\.setProperty\('mask-image',\s*'none',\s*'important'\)/, 'export-menu clears scroll-fade mask-image on scrollers');
   const inlineIdx = exportMenuSrc.indexOf('inlineStyle(srcNodes[i], dstNodes[i]);');
   const opacityIdx = exportMenuSrc.indexOf("dimmed.style.setProperty('opacity', '1', 'important');");
   assert.ok(inlineIdx > 0 && opacityIdx > inlineIdx, 'export-menu resets .is-dimmed / .is-step-dim opacity after inlineStyle');
@@ -669,7 +696,9 @@ test('diagram export: export-menu rasterize preserves root[data-dd-ui], drops ch
   assert.equal(cloneMain.querySelector('#dim-node').style.getPropertyValue('opacity'), '1 !important');
   assert.equal(cloneMain.querySelector('#dim-step').style.getPropertyValue('opacity'), '1 !important');
   assert.equal(cloneMain.querySelector('#dd-root').style.getPropertyValue('overflow'), 'visible !important');
+  assert.equal(cloneMain.querySelector('#dd-root').style.getPropertyValue('mask-image'), 'none !important');
   assert.equal(cloneMain.querySelector('#dd-plot').style.getPropertyValue('overflow'), 'visible !important');
+  assert.equal(cloneMain.querySelector('#dd-plot').style.getPropertyValue('mask-image'), 'none !important');
   assert.equal(cloneMain.querySelector('#dd-plot').style.getPropertyValue('height'), 'auto !important');
   assert.equal(cloneMain.querySelector('#dd-plot').style.getPropertyValue('max-height'), 'none !important');
 });
@@ -691,7 +720,7 @@ test('diagram scale: renderDoc keeps .am-dd-wires svg dimensions unchanged at sc
   assert.match(html, /<svg class="am-dd-wires" aria-hidden="true" viewBox="0 0 600 300" width="600" height="300">/);
 });
 
-test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg only, and excludes .am-dd from lightbox', () => {
+test('diagram runtime: page.js tracks .am-dd-plot scroll cues (not .am-dd), scales .am-dd-plot svg only, and excludes .am-dd from lightbox', () => {
   const makeSvg = (w, h, { parentClass, className = '', role = null } = {}) => {
     const attrs = new Map([['width', String(w)], ['height', String(h)]]);
     if (role) attrs.set('role', role);
@@ -721,6 +750,7 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
   };
 
   const ddBox = makeScroller();
+  const ddPlotBox = makeScroller();
   const plotSvg = makeSvg(400, 200, { parentClass: 'am-dd-plot' });
   const wiresSvg = makeSvg(600, 300, { parentClass: 'am-dd-stage', className: 'am-dd-wires' });
   const diagramSvg = makeSvg(300, 150, { parentClass: 'am-diagram', role: 'img' });
@@ -765,8 +795,13 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
     },
     querySelectorAll(sel) {
       queried.push(sel);
-      if (sel === '.am-diagram:not(.am-lightbox-canvas), .am-dd, .am-code, .am-annot-scroll') return [ddBox];
       const parts = splitTopLevelSelectors(sel);
+      if (parts.includes('.am-dd-plot') || parts.includes('.am-dd')) {
+        const hits = [];
+        if (parts.includes('.am-dd')) hits.push(ddBox);
+        if (parts.includes('.am-dd-plot')) hits.push(ddPlotBox);
+        return hits;
+      }
       const hits = svgs.filter((svg) => parts.some((p) => matchesSvg(svg, p)));
       return hits;
     },
@@ -781,10 +816,14 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
     addEventListener: (type, fn) => { listeners[type] = fn; },
   });
 
-  assert.equal(ddBox.classList.has('am-more-right'), true, '.am-dd gets horizontal scroll fade cue');
-  assert.ok(queried.includes('.am-diagram:not(.am-lightbox-canvas), .am-dd, .am-code, .am-annot-scroll'));
+  assert.equal(ddPlotBox.classList.has('am-more-right'), true, '.am-dd-plot gets horizontal scroll fade cue');
+  assert.equal(ddBox.classList.has('am-more-right'), false, '.am-dd does not get horizontal scroll fade cue');
+  assert.equal(ddBox.classList.has('am-more-left'), false, '.am-dd does not get left horizontal scroll fade cue');
+  assert.ok(queried.includes('.am-diagram:not(.am-lightbox-canvas), .am-dd-plot, .am-code, .am-annot-scroll'));
+  assert.equal(queried.some((q) => splitTopLevelSelectors(q).includes('.am-dd')), false, 'scroll cues must not target .am-dd');
   assert.equal(queried.includes('.am-diagram:not(.am-lightbox-canvas)'), true, 'lightbox stays scoped to .am-diagram');
   assert.equal(ddBox.prepended.length, 0, '.am-dd does not receive a lightbox expand button');
+  assert.equal(ddPlotBox.prepended.length, 0, '.am-dd-plot does not receive a lightbox expand button');
 
   scaleUp.on_click();
   assert.equal(rootProps.get('--am-scale'), '1.05');

@@ -137,7 +137,13 @@ test('diagram browser: filter toggles edges/labels, click pins node and detail, 
   await load();
   assert.deepEqual(await evaluate('window.__errors'), []);
 
-  const state = await evaluate(`(() => {
+  const state = await evaluate(`(async () => {
+    const waitFor = async (pred) => {
+      for (let i = 0; i < 20; i++) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+    };
     const toolbar = document.querySelector('[data-dd-ui]');
     const asyncCb = document.querySelector('[data-dd-filter="async"]');
     asyncCb.checked = false;
@@ -145,8 +151,38 @@ test('diagram browser: filter toggles edges/labels, click pins node and detail, 
     const filteredAsync = [...document.querySelectorAll('[data-dd-kind="async"]')].every((el) => el.classList.contains('is-filtered'));
     const syncVisible = [...document.querySelectorAll('[data-dd-kind="sync"]')].every((el) => !el.classList.contains('is-filtered'));
 
+    const dd = document.querySelector('.am-dd');
+    const probe = (props) => {
+      const el = document.createElement('div');
+      Object.assign(el.style, props);
+      dd.append(el);
+      const cs = getComputedStyle(el);
+      const out = { bg: cs.backgroundColor, color: cs.color, border: cs.borderTopColor };
+      el.remove();
+      return out;
+    };
+    const tokens = {
+      paper: probe({ backgroundColor: 'var(--paper)' }).bg,
+      accent: probe({ color: 'var(--accent)' }).color,
+      accentBg: probe({ backgroundColor: 'var(--accent-bg)' }).bg,
+      line: probe({ borderTopColor: 'var(--line)' }).border,
+    };
+
     const api = document.querySelector('[data-dd-node="api"]');
+    const idleCs = getComputedStyle(api);
+    const idle = {
+      bg: idleCs.backgroundColor,
+      borderLeftWidth: idleCs.borderLeftWidth,
+      borderLeftColor: idleCs.borderLeftColor,
+      borderTopColor: idleCs.borderTopColor,
+      outlineStyle: idleCs.outlineStyle,
+    };
+
     api.click();
+    await waitFor(() => getComputedStyle(api).backgroundColor === tokens.accentBg && getComputedStyle(api).borderTopColor === tokens.accent);
+    const pinnedCs = getComputedStyle(api);
+    const detailEl = document.querySelector('[data-dd-detail="api"]');
+    const detailCs = getComputedStyle(detailEl);
     const pinned = {
       toolbarShown: !toolbar.hidden,
       filteredAsync,
@@ -154,18 +190,39 @@ test('diagram browser: filter toggles edges/labels, click pins node and detail, 
       apiPressed: api.getAttribute('aria-pressed'),
       gwDimmed: document.querySelector('[data-dd-node="gw"]').classList.contains('is-dimmed'),
       dbDimmed: document.querySelector('[data-dd-node="db"]').classList.contains('is-dimmed'),
-      detailSelected: document.querySelector('[data-dd-detail="api"]').classList.contains('is-selected'),
+      detailSelected: detailEl.classList.contains('is-selected'),
+      detailOutlineStyle: detailCs.outlineStyle,
+      detailOutlineOffset: detailCs.outlineOffset,
       status: document.querySelector('[data-dd-status]').textContent,
+      bg: pinnedCs.backgroundColor,
+      borderTopColor: pinnedCs.borderTopColor,
+      outlineStyle: pinnedCs.outlineStyle,
+      outlineColor: pinnedCs.outlineColor,
+      outlineWidth: pinnedCs.outlineWidth,
+      outlineOffset: pinnedCs.outlineOffset,
     };
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await waitFor(() => getComputedStyle(api).backgroundColor === tokens.paper);
+    const resetCs = getComputedStyle(api);
     return {
+      tokens,
+      idle,
       ...pinned,
       afterEscPressed: api.getAttribute('aria-pressed'),
       afterEscDetail: document.querySelector('[data-dd-detail="api"]').classList.contains('is-selected'),
       afterEscDimmed: document.querySelectorAll('.am-dd .is-dimmed').length,
+      afterEscBg: resetCs.backgroundColor,
+      afterEscOutlineStyle: resetCs.outlineStyle,
     };
   })()`);
+
+  assert.notEqual(state.tokens.paper, state.tokens.accentBg);
+  assert.equal(state.idle.bg, state.tokens.paper, 'idle .am-dd-node--accent computes --paper instead of --accent-bg');
+  assert.equal(state.idle.borderLeftWidth, '3px');
+  assert.equal(state.idle.borderLeftColor, state.tokens.accent);
+  assert.equal(state.idle.borderTopColor, state.tokens.line);
+  assert.equal(state.idle.outlineStyle, 'none');
 
   assert.equal(state.toolbarShown, true);
   assert.equal(state.filteredAsync, true);
@@ -174,10 +231,21 @@ test('diagram browser: filter toggles edges/labels, click pins node and detail, 
   assert.equal(state.gwDimmed, false);
   assert.equal(state.dbDimmed, true);
   assert.equal(state.detailSelected, true);
+  assert.notEqual(state.detailOutlineStyle, 'none');
+  assert.equal(state.detailOutlineOffset, '-2px');
   assert.match(state.status, /API Router.*pinned/i);
+  assert.equal(state.bg, state.tokens.accentBg);
+  assert.equal(state.borderTopColor, state.tokens.accent);
+  assert.notEqual(state.outlineStyle, 'none');
+  assert.equal(state.outlineColor, state.tokens.accent);
+  assert.equal(state.outlineWidth, '2px');
+  assert.equal(state.outlineOffset, '-2px');
+
   assert.equal(state.afterEscPressed, 'false');
   assert.equal(state.afterEscDetail, false);
   assert.equal(state.afterEscDimmed, 0);
+  assert.equal(state.afterEscBg, state.tokens.paper);
+  assert.equal(state.afterEscOutlineStyle, 'none');
 });
 
 test('diagram browser: drag-selecting text inside a node does not pin/dim and inserts quote into comment editor', { skip: SKIP }, async () => {
@@ -566,6 +634,7 @@ lang: en
     const text = g.querySelector('text');
     const marker = document.querySelector('.am-dd-wires marker');
     const markerPath = marker.querySelector('path');
+    const gCs = getComputedStyle(g);
     const pathCs = getComputedStyle(path);
     const polyCs = getComputedStyle(poly);
     const textCs = getComputedStyle(text);
@@ -574,6 +643,8 @@ lang: en
       accent,
       gActive: g.classList.contains('is-active'),
       markerActive: marker.classList.contains('is-active'),
+      gOutlineStyle: gCs.outlineStyle,
+      pathOutlineStyle: pathCs.outlineStyle,
       pathStroke: pathCs.stroke,
       pathWidth: pathCs.strokeWidth,
       polyFill: polyCs.fill,
@@ -587,6 +658,8 @@ lang: en
 
   assert.equal(res.gActive, true);
   assert.equal(res.markerActive, true);
+  assert.equal(res.gOutlineStyle, 'none');
+  assert.equal(res.pathOutlineStyle, 'none');
   assert.equal(res.pathStroke, res.accent);
   assert.equal(res.pathWidth, '2px');
   assert.equal(res.polyFill, res.accent);
@@ -612,7 +685,7 @@ lang: en
   </div>
   <div class="am-dd-tab-panel" data-dd-tab-panel="a">
     <div class="am-dd-plot">
-      <svg viewBox="0 0 1400 80" width="1400" height="80"><rect width="1400" height="80" fill="currentColor"/></svg>
+      <svg viewBox="0 0 1400 80" width="1400" height="80" style="min-width: 1400px"><rect width="1400" height="80" fill="currentColor"/></svg>
     </div>
     <div class="am-dd-card">Plot summary</div>
   </div>
@@ -639,6 +712,7 @@ lang: en
   const clip = await evaluate(`(async () => {
     const rootWithUi = document.querySelector('.am-dd[data-dd-tabs][data-dd-ui]');
     const initiallyShown = !rootWithUi.hidden;
+    const plotHadMoreRight = document.querySelector('.am-dd-plot').classList.contains('am-more-right');
     document.querySelector('[data-dd-node="gw"]').click();
 
     let svgSrc = null;
@@ -673,10 +747,13 @@ lang: en
       dbOpacity: doc?.querySelector('[data-dd-node="db"]')?.style?.opacity ?? null,
       ddOverflow: doc?.querySelector('.am-dd')?.style?.overflow ?? null,
       plotOverflow: doc?.querySelector('.am-dd-plot')?.style?.overflow ?? null,
+      plotMask: doc?.querySelector('.am-dd-plot')?.style?.maskImage ?? null,
+      plotHadMoreRight,
     };
   })()`);
 
   assert.equal(clip.initiallyShown, true);
+  assert.equal(clip.plotHadMoreRight, true);
   assert.equal(clip.png, true);
   assert.equal(clip.hasRootUi, true);
   assert.equal(clip.hasChildUi, false);
@@ -684,6 +761,7 @@ lang: en
   assert.equal(clip.dbOpacity, '1');
   assert.equal(clip.ddOverflow, 'visible');
   assert.equal(clip.plotOverflow, 'visible');
+  assert.equal(clip.plotMask, 'none');
 
   const pngDir = join(tmp, 'dd-pngs');
   const slices = await writePngSlices({ page: send, evaluate }, expFile, pngDir);
@@ -706,6 +784,7 @@ lang: en
       rootOverflowX: getComputedStyle(rootUi).overflowX,
       plotOverflow: getComputedStyle(plot).overflow,
       plotOverflowX: getComputedStyle(plot).overflowX,
+      plotMask: getComputedStyle(plot).maskImage,
     };
   })()`);
 
@@ -717,4 +796,99 @@ lang: en
   assert.equal(pngDom.rootOverflowX, 'visible');
   assert.equal(pngDom.plotOverflow, 'visible');
   assert.equal(pngDom.plotOverflowX, 'visible');
+  assert.equal(pngDom.plotMask, 'none');
+});
+
+test('diagram browser: overflowing .am-dd never masks .am-dd-details while .am-dd-plot keeps scroll fade cues and focus-visible keeps 2px offset', { skip: SKIP }, async () => {
+  const overflowFile = join(tmp, 'dd-overflow-focus.html');
+  const draft = `---
+title: Overflow & Focus
+lang: en
+---
+## A Overflowing stage & plot
+\`\`\`diagram
+<div class="am-dd" data-dd-explore>
+  <div class="am-dd-stage am-dd-stage--coords" style="--dd-w: 960px">
+    <div class="am-dd-node" data-dd-node="gw" tabindex="0">Gateway</div>
+    <div class="am-dd-node am-dd-node--accent" data-dd-node="api" tabindex="0">API Router</div>
+  </div>
+  <div class="am-dd-plot">
+    <svg viewBox="0 0 1200 80" width="1200" height="80" style="min-width: 1200px"><rect width="1200" height="80" fill="currentColor"/></svg>
+  </div>
+  <dl class="am-dd-details">
+    <div class="am-dd-detail" data-dd-detail="gw"><dt>Gateway</dt><dd>Terminates TLS.</dd></div>
+    <div class="am-dd-detail" data-dd-detail="api"><dt>API Router</dt><dd>Routes traffic.</dd></div>
+  </dl>
+</div>
+\`\`\`
+`;
+  writeFileSync(overflowFile, renderDoc(draft).html);
+  await send('Emulation.setDeviceMetricsOverride', { width: 760, height: 900, deviceScaleFactor: 1, mobile: false });
+  try {
+    await load(overflowFile);
+    assert.deepEqual(await evaluate('window.__errors'), []);
+    await evaluate('new Promise((r) => setTimeout(r, 150))');
+
+    const scrollState = await evaluate(`(() => {
+      const dd = document.querySelector('.am-dd');
+      const details = document.querySelector('.am-dd-details');
+      const plot = document.querySelector('.am-dd-plot');
+      const initial = {
+        ddOverflows: dd.scrollWidth > dd.clientWidth,
+        ddMoreRight: dd.classList.contains('am-more-right'),
+        ddMoreLeft: dd.classList.contains('am-more-left'),
+        ddMask: getComputedStyle(dd).maskImage,
+        detailsMask: getComputedStyle(details).maskImage,
+        plotOverflows: plot.scrollWidth > plot.clientWidth,
+        plotMoreRight: plot.classList.contains('am-more-right'),
+        plotMask: getComputedStyle(plot).maskImage,
+      };
+      dd.classList.add('am-more-right');
+      const forcedDdMask = getComputedStyle(dd).maskImage;
+      dd.classList.remove('am-more-right');
+      return { ...initial, forcedDdMask };
+    })()`);
+
+    assert.equal(scrollState.ddOverflows, true);
+    assert.equal(scrollState.ddMoreRight, false, '.am-dd does not receive .am-more-right');
+    assert.equal(scrollState.ddMoreLeft, false, '.am-dd does not receive .am-more-left');
+    assert.equal(scrollState.ddMask, 'none');
+    assert.equal(scrollState.forcedDdMask, 'none', '.am-dd.am-more-right defensively keeps maskImage none');
+    assert.equal(scrollState.detailsMask, 'none');
+    assert.equal(scrollState.plotOverflows, true);
+    assert.equal(scrollState.plotMoreRight, true, '.am-dd-plot receives .am-more-right');
+    assert.notEqual(scrollState.plotMask, 'none');
+
+    // Keyboard focus via Tab on pinned [data-dd-node] preserves full --accent outline and 2px offset.
+    await evaluate('document.querySelector(\'[data-dd-node="api"]\').click()');
+    await evaluate('document.querySelector(\'[data-dd-node="gw"]\').focus()');
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    const focusState = await evaluate(`(() => {
+      const api = document.querySelector('[data-dd-node="api"]');
+      const probe = document.createElement('div');
+      probe.style.color = 'var(--accent)';
+      document.querySelector('.am-dd').append(probe);
+      const accent = getComputedStyle(probe).color;
+      probe.remove();
+      const cs = getComputedStyle(api);
+      return {
+        accent,
+        activeElIsApi: document.activeElement === api,
+        apiPressed: api.getAttribute('aria-pressed'),
+        focusVisible: api.matches(':focus-visible'),
+        isActive: api.classList.contains('is-active'),
+        outlineColor: cs.outlineColor,
+        outlineOffset: cs.outlineOffset,
+      };
+    })()`);
+    assert.equal(focusState.activeElIsApi, true);
+    assert.equal(focusState.apiPressed, 'true');
+    assert.equal(focusState.focusVisible, true);
+    assert.equal(focusState.isActive, true);
+    assert.equal(focusState.outlineColor, focusState.accent);
+    assert.equal(focusState.outlineOffset, '2px');
+  } finally {
+    await send('Emulation.clearDeviceMetricsOverride');
+  }
 });

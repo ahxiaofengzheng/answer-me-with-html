@@ -12,6 +12,8 @@
   text-align: start;
 }
 .am-dd--wide { width: 100%; }
+.am-dd.am-more-left,
+.am-dd.am-more-right { mask-image: none; }
 .am-dd [hidden] { display: none; }
 
 /* Header */
@@ -233,8 +235,10 @@
   transition: opacity 0.15s, border-color 0.15s, background-color 0.15s;
 }
 .am-dd-node--accent {
-  border-color: var(--accent);
-  background: var(--accent-bg);
+  border-color: var(--line);
+  border-inline-start: 3px solid var(--accent);
+  padding-inline-start: 10px;
+  background: var(--paper);
 }
 .am-dd-node--link {
   border-color: var(--accent);
@@ -488,10 +492,6 @@
 
 /* Interactive states */
 [data-dd-node] { cursor: pointer; }
-[data-dd-node]:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
 .am-dd .is-dimmed,
 .am-dd .is-step-dim { opacity: 0.28; }
 .am-dd .is-filtered { display: none; }
@@ -501,8 +501,25 @@
 .am-dd .is-step-active:not(.am-mark) {
   border-color: var(--accent);
   background: var(--accent-bg);
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: -2px;
 }
-.am-dd .am-dd-wires .is-active { --edge-color: var(--accent); }
+.am-dd [data-dd-node][aria-pressed="true"]:not(.am-mark),
+.am-dd .is-step-active:not(.am-mark) {
+  outline: 2px solid var(--accent);
+}
+[data-dd-node]:focus-visible,
+.am-dd [data-dd-node]:focus-visible,
+.am-dd [data-dd-node][aria-pressed="true"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.am-dd .am-dd-wires .is-active {
+  --edge-color: var(--accent);
+  outline: none;
+}
+.am-dd .am-dd-wires .is-step-active,
+.am-dd .am-dd-plot svg :is(.is-active, .is-step-active) { outline: none; }
 .am-dd .am-dd-wires :is(:is(path, line, polyline).is-active, g.is-active :is(path, line, polyline):not(marker *)) {
   stroke: var(--accent);
   stroke-width: 2;

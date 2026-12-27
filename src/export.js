@@ -22,6 +22,7 @@ const CHROME_CSS = `.am-width-handle, .am-width-panel, .am-width-trigger,
   display: none !important;
 }
 .am-dd, .am-dd-plot { overflow: visible !important; overflow-x: visible !important; }
+.am-more-left, .am-more-right { mask-image: none !important; }
 .am-dd .is-dimmed, .am-dd .is-step-dim { opacity: 1 !important; transition: none !important; }
 .am-table-sort::after { content: none !important; }
 .am-head::before { display: none !important; }`;

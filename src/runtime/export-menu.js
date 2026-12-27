@@ -166,6 +166,7 @@
         scroller.style.setProperty('height', 'auto', 'important');
         scroller.style.setProperty('max-height', 'none', 'important');
       }
+      scroller.style.setProperty('mask-image', 'none', 'important');
     }
     clone.style.margin = '0';
     clone.style.width = `${width}px`;
