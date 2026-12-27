@@ -133,7 +133,7 @@
   };
 
   // The page's chrome means nothing in a picture: remove the controls and the navigational rail from the clone; a runtime-made control opts out with data-export-skip.
-  const CHROME = '.am-width-handle, .am-code-copy, .am-diagram-expand, .am-table-controls, [class*="delta-switch"], .am-toc, .am-remark-hover, .am-mark-note, .am-comment-btn, .am-comment, [data-dd-ui], [data-dd-reset], [data-export-skip]';
+  const CHROME = '.am-width-handle, .am-code-copy, .am-diagram-expand, .am-table-controls, [class*="delta-switch"], .am-toc, .am-remark-hover, .am-mark-note, .am-comment-btn, .am-comment, [data-dd-ui]:not(.am-dd), [data-dd-reset], [data-export-skip]';
 
   function buildSvg(width, height) {
     const clone = main.cloneNode(true);
@@ -154,10 +154,10 @@
       dimmed.style.setProperty('opacity', '1', 'important');
     }
     // A rasterized image is a static snapshot, not a scrollable viewport. Inlined computed styles turn auto heights
-    // into fixed fractional heights on scrolling containers (.am-table-wrap, .am-diagram, .am-dd, .am-annot-scroll, .am-math-block, pre),
+    // into fixed fractional heights on scrolling containers (.am-table-wrap, .am-diagram, .am-dd, .am-dd-plot, .am-annot-scroll, .am-math-block, pre),
     // and subpixel rounding inside the foreignObject can trigger unwanted scrollbars. Reset unconstrained containers to visible and auto.
     // For containers with an author-specified finite max-height, keep inlined height and max-height, and hide overflow.
-    for (const scroller of clone.querySelectorAll('.am-table-wrap, .am-diagram, .am-dd, .am-annot-scroll, .am-math-block, pre')) {
+    for (const scroller of clone.querySelectorAll('.am-table-wrap, .am-diagram, .am-dd, .am-dd-plot, .am-annot-scroll, .am-math-block, pre')) {
       const maxH = parseFloat(scroller.style.maxHeight || scroller.style.getPropertyValue('max-height'));
       if (Number.isFinite(maxH) && maxH >= 0) {
         scroller.style.setProperty('overflow', 'hidden', 'important');
@@ -212,7 +212,7 @@
     // The comment boxes and buttons are print chrome too. Hidden on the live page while the picture is measured and cloned, they leave
     // no blank space: the inlined computed heights then match a page with no box open.
     const hideComments = document.createElement('style');
-    hideComments.textContent = '.am-comment-btn, .am-comment, .am-width-handle, [data-dd-ui], [data-dd-reset] { display: none !important; }';
+    hideComments.textContent = '.am-comment-btn, .am-comment, .am-width-handle, [data-dd-ui]:not(.am-dd), [data-dd-reset] { display: none !important; }';
     document.head.append(hideComments);
     let width;
     let height;

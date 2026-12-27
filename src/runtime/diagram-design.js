@@ -6,6 +6,7 @@
   const INTERACTIVE_SEL = 'a, button, input, select, textarea, label, [contenteditable]';
   const FORM_SEL = 'input, textarea, select, [contenteditable]';
   const ESC_BLOCK_SEL = 'dialog, .am-lightbox, .am-image-lightbox, .am-remark-pop, .am-steps';
+  const ESC_OVERLAY_SEL = 'dialog[open], .am-lightbox:not([hidden]), .am-image-lightbox:not([hidden]), .am-remark-pop:not([hidden])';
 
   const roots = [...document.querySelectorAll('.am-dd')];
   if (!roots.length) return;
@@ -30,10 +31,18 @@
     return Boolean(hit && hit !== boundary);
   };
   const splitTokens = (val) => (val || '').split(/\s+/).filter(Boolean);
+  const blockedEscapes = new WeakSet();
   const isEscapeBlocked = (target) => {
     const blocker = target?.closest?.(ESC_BLOCK_SEL);
-    if (!blocker) return false;
-    return blocker.matches('dialog, .am-steps') || !blocker.hidden;
+    if (blocker) {
+      if (blocker.matches('.am-steps')) return true;
+      if (blocker.matches('dialog')) {
+        if (blocker.open || blocker.hasAttribute?.('open')) return true;
+      } else if (!blocker.hidden) {
+        return true;
+      }
+    }
+    return Boolean(document.querySelector?.(ESC_OVERLAY_SEL));
   };
 
   function setupExplore(root) {
@@ -511,8 +520,14 @@
     entry.explore?.onClick(target);
   });
 
+  // Capture Escape state before earlier bubble listeners (such as remark.js) hide popovers and restore focus.
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && isEscapeBlocked(e.target)) blockedEscapes.add(e);
+  }, true);
+
   document.addEventListener('keydown', (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === 'Escape' && (blockedEscapes.has(e) || isEscapeBlocked(e.target))) return;
     if (e.target?.closest?.(FORM_SEL)) return;
     const root = e.target?.closest?.('.am-dd');
     const entry = root && controllers.get(root);
@@ -521,7 +536,7 @@
       if (entry.steps?.onKeydown(e)) return;
       if (entry.explore?.onKeydown(e)) return;
     }
-    if (e.key === 'Escape' && !isEscapeBlocked(e.target)) {
+    if (e.key === 'Escape') {
       for (const c of controllers.values()) c.explore?.onEscape();
     }
   });

@@ -435,13 +435,21 @@ test('diagram css: pages with diagram include theme-mapped DD_CSS, interactive s
   }
 
   const printBlock = DD_CSS.match(/@media\s+print\s*\{([\s\S]*)\}\s*$/)?.[1] ?? '';
-  assert.match(printBlock, /\[data-dd-ui\][\s\S]*display:\s*none\s*!important/);
+  assert.match(printBlock, /\[data-dd-ui\]:not\(\.am-dd\)[\s\S]*display:\s*none\s*!important/);
+  assert.doesNotMatch(printBlock, /(^|[^\w-])\[data-dd-ui\]\s*,/);
   assert.match(printBlock, /\[data-dd-reset\][\s\S]*display:\s*none\s*!important/);
-  assert.match(printBlock, /\.am-dd\s+\.is-dimmed[\s\S]*\.am-dd\s+\.is-step-dim[\s\S]*opacity:\s*1\s*!important/);
+  assert.match(printBlock, /\.am-dd,\s*\.am-dd-plot\s*\{[^}]*overflow:\s*visible\s*!important;[^}]*overflow-x:\s*visible\s*!important;/);
+  assert.match(printBlock, /\.am-dd\s+\.is-dimmed[\s\S]*\.am-dd\s+\.is-step-dim\s*\{[^}]*opacity:\s*1\s*!important;[^}]*transition:\s*none\s*!important;/);
 
+  assert.match(DD_CSS, /\.am-dd\s+\.is-active:not\(\.am-mark\),\s*\.am-dd\s+\[data-dd-node\]\[aria-pressed="true"\]:not\(\.am-mark\),\s*\.am-dd\s+\[data-dd-detail\]\.is-selected:not\(\.am-mark\),\s*\.am-dd\s+\.is-step-active:not\(\.am-mark\)\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*background:\s*var\(--accent-bg\);/);
   assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+\.is-active\s*\{[^}]*--edge-color:\s*var\(--accent\)/);
-  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(\.is-active,\s*\.is-active\s+:is\(path,\s*line,\s*polyline\)\)\s*\{[^}]*stroke:\s*var\(--accent\)[^}]*stroke-width:\s*2/);
-  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(\.is-active polygon,\s*polygon\.is-active,\s*marker\.is-active polygon\)\s*\{[^}]*fill:\s*var\(--accent\)/);
+  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(:is\(path,\s*line,\s*polyline\)\.is-active,\s*g\.is-active\s+:is\(path,\s*line,\s*polyline\):not\(marker\s+\*\)\)\s*\{[^}]*stroke:\s*var\(--accent\)[^}]*stroke-width:\s*2/);
+  assert.doesNotMatch(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(\.is-active,/);
+  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(g\.is-active polygon,\s*polygon\.is-active,\s*marker\.is-active\s+:is\(path,\s*polygon\)\)\s*\{[^}]*fill:\s*var\(--accent\)/);
+
+  const markIdx = DD_CSS.indexOf('.am-dd.am-mark,');
+  const tableMarkMatch = DD_CSS.match(/\.am-dd\s+table\.am-mark[^{]*\{\s*background:\s*none;\s*\}/);
+  assert.ok(markIdx > 0 && tableMarkMatch && tableMarkMatch.index > markIdx, 'DD_CSS preserves table.am-mark { background: none; } after .am-dd .am-mark');
 
   assert.match(DD_CSS, /\.am-dd\.am-mark,\s*\.am-dd\s+\.am-mark,\s*\.am-dd\s+\.am-dd-node--accent\.am-mark\s*\{[^}]*border-inline-start:\s*3px solid var\(--mark\);[^}]*padding-inline-start:\s*10px;[^}]*background:\s*var\(--mark-bg\);[^}]*border-radius:\s*1px;/);
 });
@@ -473,19 +481,197 @@ test('diagram css: inline-assets bundles DD_CSS and export hides [data-dd-ui]/[d
 
   const exportSrc = readFileSync(new URL('../src/export.js', import.meta.url), 'utf8');
   const chromeCss = exportSrc.match(/const CHROME_CSS = `([\s\S]*?)`;/)?.[1] ?? '';
-  assert.ok(chromeCss.includes('[data-dd-ui]'), 'CHROME_CSS hides [data-dd-ui]');
+  assert.ok(chromeCss.includes('[data-dd-ui]:not(.am-dd)'), 'CHROME_CSS hides child [data-dd-ui] without hiding root .am-dd[data-dd-ui]');
   assert.ok(chromeCss.includes('[data-dd-reset]'), 'CHROME_CSS hides [data-dd-reset]');
-  assert.match(chromeCss, /\.am-dd\s+\.is-dimmed,\s*\.am-dd\s+\.is-step-dim\s*\{\s*opacity:\s*1\s*!important;\s*\}/);
+  assert.match(chromeCss, /\.am-dd,\s*\.am-dd-plot\s*\{\s*overflow:\s*visible\s*!important;\s*overflow-x:\s*visible\s*!important;\s*\}/);
+  assert.match(chromeCss, /\.am-dd\s+\.is-dimmed,\s*\.am-dd\s+\.is-step-dim\s*\{\s*opacity:\s*1\s*!important;\s*transition:\s*none\s*!important;\s*\}/);
 
   const exportMenuSrc = readFileSync(new URL('../src/runtime/export-menu.js', import.meta.url), 'utf8');
   const menuChrome = exportMenuSrc.match(/const CHROME = '([^']+)';/)?.[1] ?? '';
-  assert.ok(menuChrome.includes('[data-dd-ui]'), 'export-menu CHROME removes [data-dd-ui]');
+  assert.ok(menuChrome.includes('[data-dd-ui]:not(.am-dd)'), 'export-menu CHROME removes child [data-dd-ui] without removing root .am-dd[data-dd-ui]');
   assert.ok(menuChrome.includes('[data-dd-reset]'), 'export-menu CHROME removes [data-dd-reset]');
-  assert.match(exportMenuSrc, /clone\.querySelectorAll\('[^']*\.am-dd[^']*'\)/, 'export-menu resets .am-dd overflow');
+  assert.match(exportMenuSrc, /clone\.querySelectorAll\('[^']*\.am-dd,\s*\.am-dd-plot[^']*'\)/, 'export-menu resets both .am-dd and .am-dd-plot overflow');
   const inlineIdx = exportMenuSrc.indexOf('inlineStyle(srcNodes[i], dstNodes[i]);');
   const opacityIdx = exportMenuSrc.indexOf("dimmed.style.setProperty('opacity', '1', 'important');");
   assert.ok(inlineIdx > 0 && opacityIdx > inlineIdx, 'export-menu resets .is-dimmed / .is-step-dim opacity after inlineStyle');
-  assert.match(exportMenuSrc, /hideComments\.textContent = '[^']*\[data-dd-ui\][^']*\[data-dd-reset\][^']*';/);
+  assert.match(exportMenuSrc, /hideComments\.textContent = '[^']*\[data-dd-ui\]:not\(\.am-dd\)[^']*\[data-dd-reset\][^']*';/);
+});
+
+test('diagram export: export-menu rasterize preserves root[data-dd-ui], drops child [data-dd-ui]/[data-dd-reset], clears dimming, and resets .am-dd/.am-dd-plot overflow', async () => {
+  const h = createDdHarness();
+  const makeStyle = (init = '') => {
+    const props = new Map();
+    const parse = (css) => {
+      props.clear();
+      for (const decl of String(css).split(';')) {
+        const idx = decl.indexOf(':');
+        if (idx < 0) continue;
+        props.set(decl.slice(0, idx).trim(), decl.slice(idx + 1).trim());
+      }
+    };
+    if (init) parse(init);
+    return {
+      get cssText() {
+        return [...props.entries()].map(([k, v]) => `${k}:${v}`).join(';');
+      },
+      set cssText(v) { parse(v); },
+      get maxHeight() { return props.get('max-height') ?? ''; },
+      set maxHeight(v) { props.set('max-height', String(v)); },
+      getPropertyValue: (k) => props.get(k) ?? '',
+      setProperty: (k, v, prio) => props.set(k, prio ? `${v} !${prio}` : String(v)),
+      removeProperty: (k) => props.delete(k),
+    };
+  };
+  const decorateTree = (node) => {
+    node.style = makeStyle();
+    node.getBoundingClientRect = () => ({ width: 800, height: 400, left: 0, right: 800, top: 0, bottom: 400 });
+    node.scrollWidth = 800;
+    node.scrollHeight = 400;
+    node.cloneNode = (deep) => {
+      const copy = h.makeEl(node.localName, {});
+      if (node.getAttribute('class')) copy.setAttribute('class', node.getAttribute('class'));
+      for (const k of ['data-dd-ui', 'data-dd-tabs', 'data-dd-reset', 'data-dd-node', 'id']) {
+        if (node.hasAttribute(k)) copy.setAttribute(k, node.getAttribute(k));
+      }
+      if (node.textContent && node.children.length === 0) copy.textContent = node.textContent;
+      if (deep) copy.append(...node.children.map((c) => c.cloneNode(true)));
+      decorateTree(copy);
+      return copy;
+    };
+    for (const c of node.children) decorateTree(c);
+    return node;
+  };
+
+  const exportBtn = h.makeEl('button', { type: 'button', 'data-am': 'export', text: 'Export' });
+  const copyItem = h.makeEl('button', { type: 'button', 'data-export': 'copy', 'aria-describedby': 'exp-copy-note' });
+  const downloadItem = h.makeEl('button', { type: 'button', 'data-export': 'download', 'aria-describedby': 'exp-dl-note' });
+  const pdfItem = h.makeEl('button', { type: 'button', 'data-export': 'pdf', 'aria-describedby': 'exp-pdf-note' });
+  const menu = h.makeEl('div', { id: 'am-export', 'data-working': 'Working', 'data-copied': 'Copied', 'data-saved': 'Saved', 'data-failed': 'Failed' }, [
+    copyItem, downloadItem, pdfItem,
+    h.makeEl('span', { id: 'exp-copy-note' }),
+    h.makeEl('span', { id: 'exp-dl-note' }),
+    h.makeEl('span', { id: 'exp-pdf-note' }),
+  ]);
+
+  const ddChildUi = h.makeEl('div', { class: 'am-dd-toolbar', 'data-dd-ui': '', id: 'dd-child-ui' }, [
+    h.makeEl('button', { type: 'button', 'data-dd-reset': '', id: 'dd-reset-inside', text: 'Reset' }),
+  ]);
+  const ddResetOutside = h.makeEl('button', { type: 'button', 'data-dd-reset': '', id: 'dd-reset-outside', text: 'Reset all' });
+  const dimmedNode = h.makeEl('div', { class: 'am-dd-node is-dimmed', id: 'dim-node', text: 'Node' });
+  const dimmedStep = h.makeEl('div', { class: 'am-dd-node is-step-dim', id: 'dim-step', text: 'Step' });
+  const plotBox = h.makeEl('div', { class: 'am-dd-plot', id: 'dd-plot' }, [h.makeEl('svg', {})]);
+  const ddRoot = h.makeEl('div', { class: 'am-dd', 'data-dd-tabs': '', 'data-dd-ui': '', id: 'dd-root' }, [
+    ddChildUi, ddResetOutside, dimmedNode, dimmedStep, plotBox,
+  ]);
+  const main = h.makeEl('main', { class: 'am-doc' }, [ddRoot]);
+  const head = h.makeEl('head');
+  h.body.append(exportBtn, menu, main);
+  decorateTree(main);
+  decorateTree(exportBtn);
+  decorateTree(menu);
+  h.doc.head = head;
+  h.doc.styleSheets = [];
+  h.doc.fonts = { ready: Promise.resolve() };
+  h.doc.getElementById = (id) => h.body.querySelector(`#${id}`);
+  const origCreate = h.doc.createElement;
+  h.doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    decorateTree(el);
+    if (tag === 'canvas') {
+      el.getContext = () => ({ drawImage() {} });
+      el.toBlob = (cb) => cb({ size: 16, type: 'image/png' });
+    }
+    return el;
+  };
+  h.doc.createElementNS = (_ns, tag) => decorateTree(origCreate(tag));
+
+  let capturedSvg = null;
+  let clipboardItems = null;
+  let hideCssDuringMeasure = '';
+  const exportErrors = [];
+  const origMainRect = main.getBoundingClientRect;
+  main.getBoundingClientRect = () => {
+    hideCssDuringMeasure = head.children.map((s) => s.textContent).join('\n');
+    return origMainRect();
+  };
+
+  const exportMenuCode = readFileSync(new URL('../src/runtime/export-menu.js', import.meta.url), 'utf8');
+  runInNewContext(exportMenuCode, {
+    window: {
+      ...h.win,
+      isSecureContext: true,
+      devicePixelRatio: 1,
+      scrollX: 0,
+      scrollY: 0,
+      scrollTo() {},
+      dispatchEvent() {},
+    },
+    document: h.doc,
+    navigator: {
+      userAgent: 'Mozilla/5.0 Chrome/120.0.0.0',
+      clipboard: {
+        write: async (items) => {
+          await items[0].map['image/png'];
+          clipboardItems = items;
+        },
+      },
+    },
+    HTMLElement: { prototype: {} },
+    XMLSerializer: class {
+      serializeToString(svg) { capturedSvg = svg; return '<svg/>'; }
+    },
+    Image: class {
+      set src(_v) { queueMicrotask(() => this.onload?.()); }
+    },
+    ClipboardItem: class {
+      constructor(map) { this.map = map; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    getComputedStyle: (el) => {
+      const vals = {
+        color: 'rgb(0, 0, 0)',
+        'font-family': 'sans-serif',
+        'font-size': '16px',
+        'line-height': '24px',
+        'background-color': 'rgb(255, 255, 255)',
+        'background-image': 'none',
+        direction: 'ltr',
+        content: 'none',
+        opacity: el.classList.contains('is-dimmed') || el.classList.contains('is-step-dim') ? '0.28' : '1',
+        'overflow-x': el.classList.contains('am-dd') || el.classList.contains('am-dd-plot') ? 'auto' : 'visible',
+        height: el.classList.contains('am-dd') || el.classList.contains('am-dd-plot') ? '240px' : 'auto',
+        'max-height': 'none',
+      };
+      const keys = Object.keys(vals);
+      return Object.assign([...keys], {
+        getPropertyValue: (k) => vals[k] ?? '',
+      });
+    },
+    requestAnimationFrame: (fn) => fn(0),
+    setTimeout,
+    clearTimeout,
+    console: { ...console, error: (...args) => exportErrors.push(args.map((a) => (a?.stack ?? String(a))).join(' ')) },
+  });
+
+  copyItem.dispatchEvent({ type: 'click' });
+  for (let i = 0; i < 50 && (!clipboardItems || !capturedSvg) && !exportErrors.length; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.deepEqual(exportErrors, [], 'export-menu rasterize should not throw');
+  assert.ok(capturedSvg, 'export-menu buildSvg produced SVG root');
+  assert.ok(clipboardItems?.length === 1, 'clipboard write received PNG item');
+  assert.match(hideCssDuringMeasure, /\[data-dd-ui\]:not\(\.am-dd\)/, 'hideComments leaves root[data-dd-ui] visible during measurement');
+
+  const cloneMain = capturedSvg.querySelector('main');
+  assert.ok(cloneMain.querySelector('#dd-root'), 'root .am-dd[data-dd-ui] stays in exported SVG');
+  assert.equal(cloneMain.querySelector('#dd-child-ui'), null, 'child [data-dd-ui] is removed from exported SVG');
+  assert.equal(cloneMain.querySelector('#dd-reset-outside'), null, '[data-dd-reset] is removed from exported SVG');
+  assert.equal(cloneMain.querySelector('#dim-node').style.getPropertyValue('opacity'), '1 !important');
+  assert.equal(cloneMain.querySelector('#dim-step').style.getPropertyValue('opacity'), '1 !important');
+  assert.equal(cloneMain.querySelector('#dd-root').style.getPropertyValue('overflow'), 'visible !important');
+  assert.equal(cloneMain.querySelector('#dd-plot').style.getPropertyValue('overflow'), 'visible !important');
+  assert.equal(cloneMain.querySelector('#dd-plot').style.getPropertyValue('height'), 'auto !important');
+  assert.equal(cloneMain.querySelector('#dd-plot').style.getPropertyValue('max-height'), 'none !important');
 });
 
 test('diagram scale: renderDoc keeps .am-dd-wires svg dimensions unchanged at scale 1.5', () => {
@@ -611,30 +797,7 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
 });
 
 function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionText = '', remarkOn = false } = {}) {
-  const matchSimple = (el, sel) => {
-    const s = sel.trim();
-    if (!s) return false;
-    if (s.includes(',')) return s.split(',').some((part) => matchSimple(el, part));
-    let rest = s;
-    const tagMatch = rest.match(/^[a-zA-Z][\w-]*/);
-    if (tagMatch) {
-      if (el.tagName !== tagMatch[0].toUpperCase()) return false;
-      rest = rest.slice(tagMatch[0].length);
-    }
-    const attrMatches = [...rest.matchAll(/\[([^\]=~|^$*]+)(?:="([^"]*)")?\]/g)];
-    for (const m of attrMatches) {
-      const name = m[1];
-      if (!el.hasAttribute(name)) return false;
-      if (m[2] !== undefined && el.getAttribute(name) !== m[2]) return false;
-    }
-    rest = rest.replace(/\[[^\]]+\]/g, '');
-    const classMatches = [...rest.matchAll(/\.([\w-]+)/g)];
-    for (const m of classMatches) {
-      if (!el.classList.contains(m[1])) return false;
-    }
-    rest = rest.replace(/\.[\w-]+/g, '');
-    return rest === '';
-  };
+  const matchSimple = (el, sel) => matchesSelector(el, sel);
 
   let doc;
   const makeEl = (tag, attrs = {}, children = []) => {
@@ -642,11 +805,13 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
     const classes = new Set();
     const listeners = new Map();
     let textContent = '';
+    const toAttr = (prop) => `data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
     const el = {
       tagName: tag.toUpperCase(),
+      get localName() { return el.tagName.toLowerCase(); },
       parentElement: null,
       children: [],
-      hidden: false,
+      get firstChild() { return el.children[0] ?? null; },
       checked: false,
       defaultChecked: undefined,
       disabled: false,
@@ -654,11 +819,27 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
       tabIndex: -1,
       type: '',
       focused: false,
+      offsetWidth: 120,
+      offsetHeight: 48,
+      style: {},
+      get className() { return [...classes].join(' '); },
+      set className(v) { el.setAttribute('class', v); },
+      get hidden() { return attrMap.has('hidden'); },
+      set hidden(v) {
+        if (v) attrMap.set('hidden', '');
+        else attrMap.delete('hidden');
+      },
+      dataset: new Proxy({}, {
+        get: (_, prop) => attrMap.get(toAttr(prop)),
+        set: (_, prop, v) => { attrMap.set(toAttr(prop), String(v)); return true; },
+        deleteProperty: (_, prop) => { attrMap.delete(toAttr(prop)); return true; },
+      }),
       get textContent() {
         return textContent || el.children.map((c) => c.textContent).join('');
       },
       set textContent(v) {
         textContent = String(v);
+        if (el.children.length && textContent === '') el.children.length = 0;
       },
       classList: {
         add: (...names) => names.forEach((n) => classes.add(n)),
@@ -671,29 +852,77 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
         },
         contains: (n) => classes.has(n),
       },
-      hasAttribute: (k) => attrMap.has(k) || (k === 'hidden' && el.hidden),
-      getAttribute: (k) => {
-        if (k === 'hidden') return el.hidden ? '' : null;
-        return attrMap.has(k) ? attrMap.get(k) : null;
-      },
+      hasAttribute: (k) => attrMap.has(k),
+      getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
       setAttribute: (k, v) => {
         const s = String(v);
-        if (k === 'hidden') { el.hidden = true; attrMap.set(k, ''); return; }
+        if (k === 'hidden') { attrMap.set('hidden', ''); return; }
         if (k === 'class') { classes.clear(); s.split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); }
         if (k === 'type') el.type = s;
         if (k === 'value') el.value = s;
         attrMap.set(k, s);
       },
       removeAttribute: (k) => {
-        if (k === 'hidden') el.hidden = false;
         attrMap.delete(k);
       },
       append(...nodes) {
         for (const n of nodes) {
+          if (typeof n === 'string') { textContent += n; continue; }
           n.parentElement = el;
           el.children.push(n);
         }
       },
+      prepend(...nodes) {
+        for (const n of [...nodes].reverse()) {
+          if (typeof n === 'string') continue;
+          n.parentElement = el;
+          el.children.unshift(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        el.children.length = 0;
+        textContent = '';
+        el.append(...nodes);
+      },
+      after(...nodes) {
+        if (!el.parentElement) return;
+        const siblings = el.parentElement.children;
+        const idx = siblings.indexOf(el);
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          if (typeof n === 'string') continue;
+          n.parentElement = el.parentElement;
+          siblings.splice(idx + 1 + i, 0, n);
+        }
+      },
+      before(...nodes) {
+        if (!el.parentElement) return;
+        const siblings = el.parentElement.children;
+        const idx = siblings.indexOf(el);
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          if (typeof n === 'string') continue;
+          n.parentElement = el.parentElement;
+          siblings.splice(idx + i, 0, n);
+        }
+      },
+      insertAdjacentElement(pos, node) {
+        if (pos === 'afterend' && el.parentElement) {
+          const siblings = el.parentElement.children;
+          const idx = siblings.indexOf(el);
+          node.parentElement = el.parentElement;
+          siblings.splice(idx + 1, 0, node);
+        }
+        return node;
+      },
+      remove() {
+        if (!el.parentElement) return;
+        const siblings = el.parentElement.children;
+        const idx = siblings.indexOf(el);
+        if (idx >= 0) siblings.splice(idx, 1);
+        el.parentElement = null;
+      },
+      getBoundingClientRect: () => ({ left: 16, right: 136, top: 20, bottom: 68, width: 120, height: 48 }),
       contains(target) {
         let cur = target;
         while (cur) {
@@ -725,7 +954,8 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
       querySelector: (sel) => el.querySelectorAll(sel)[0] ?? null,
       addEventListener(type, fn, opts) {
         const list = listeners.get(type) ?? [];
-        const entry = { fn, signal: opts?.signal };
+        const capture = opts === true || Boolean(opts?.capture);
+        const entry = { fn, capture, signal: opts?.signal };
         if (opts?.signal) {
           opts.signal.addEventListener('abort', () => {
             const arr = listeners.get(type);
@@ -735,9 +965,10 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
         list.push(entry);
         listeners.set(type, list);
       },
-      removeEventListener(type, fn) {
+      removeEventListener(type, fn, opts) {
         const arr = listeners.get(type);
-        if (arr) listeners.set(type, arr.filter((x) => x.fn !== fn));
+        const capture = opts === true || Boolean(opts?.capture);
+        if (arr) listeners.set(type, arr.filter((x) => x.fn !== fn || x.capture !== capture));
       },
       dispatchEvent(rawEv) {
         const ev = {
@@ -748,22 +979,35 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
           ...rawEv,
           target: rawEv.target ?? el,
         };
+        const path = [];
         let cur = el;
         while (cur) {
-          ev.currentTarget = cur;
-          for (const entry of [...(cur._listeners?.get(ev.type) ?? [])]) {
-            if (!entry.signal?.aborted) entry.fn(ev);
+          path.push(cur);
+          cur = cur.parentElement ?? (cur === doc.body ? doc : null);
+        }
+        for (let i = path.length - 1; i >= 0; i--) {
+          ev.currentTarget = path[i];
+          for (const entry of [...(path[i]._listeners?.get(ev.type) ?? [])]) {
+            if (entry.capture && !entry.signal?.aborted) entry.fn(ev);
+          }
+          if (ev._stopped) return ev;
+        }
+        for (let i = 0; i < path.length; i++) {
+          ev.currentTarget = path[i];
+          for (const entry of [...(path[i]._listeners?.get(ev.type) ?? [])]) {
+            if (!entry.capture && !entry.signal?.aborted) entry.fn(ev);
           }
           if (!ev.bubbles || ev._stopped) break;
-          cur = cur.parentElement ?? (cur === doc.body ? doc : null);
         }
         return ev;
       },
       focus() {
+        doc.activeElement = el;
         el.focused = true;
         el.dispatchEvent({ type: 'focus', bubbles: false });
       },
       blur() {
+        if (doc.activeElement === el) doc.activeElement = body;
         el.focused = false;
         el.dispatchEvent({ type: 'blur', bubbles: false });
       },
@@ -771,7 +1015,7 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
     };
     for (const [k, v] of Object.entries(attrs)) {
       if (k === 'text') el.textContent = v;
-      else if (k === 'hidden') { el.hidden = Boolean(v); if (v) attrMap.set('hidden', ''); }
+      else if (k === 'hidden') { if (v) attrMap.set('hidden', ''); }
       else if (k === 'checked') { el.checked = Boolean(v); el.defaultChecked = Boolean(v); }
       else if (k === 'disabled') el.disabled = Boolean(v);
       else el.setAttribute(k, v);
@@ -780,28 +1024,64 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
     return el;
   };
 
+  const docEl = makeEl('html');
   const body = makeEl('body');
-  const remarkBtn = makeEl('button', { class: remarkOn ? 'am-btn--remark is-on' : 'am-btn--remark' });
+  const remarkBtn = makeEl('button', {
+    class: remarkOn ? 'am-btn--remark is-on' : 'am-btn--remark',
+    'data-am': 'remark',
+    'data-ui': JSON.stringify({
+      button: 'Remark',
+      need: 'Pick a kind',
+      hint: 'Add a note',
+      save: 'Save',
+      remove: 'Remove',
+      clear: 'Clear',
+      clearConfirm: 'Clear {n}?',
+      section: 'Remarks',
+      kinds: { suggestion: 'Suggestion', keep: 'Keep', question: 'Question', concern: 'Concern' },
+    }),
+  });
   body.append(remarkBtn);
   const docListeners = new Map();
   doc = {
+    documentElement: docEl,
     body,
+    activeElement: body,
     _listeners: docListeners,
+    createElement: (tag) => makeEl(tag),
+    createTreeWalker(rootEl) {
+      const nodes = [];
+      const walk = (n) => {
+        if (n.children.length === 0 && n.textContent) {
+          nodes.push({ nodeType: 3, data: n.textContent, parentElement: n });
+          return;
+        }
+        for (const c of n.children) walk(c);
+      };
+      walk(rootEl);
+      let idx = 0;
+      return { nextNode: () => nodes[idx++] ?? null };
+    },
     querySelectorAll: (sel) => body.querySelectorAll(sel),
     querySelector: (sel) => body.querySelector(sel),
     addEventListener(type, fn, opts) {
       const list = docListeners.get(type) ?? [];
-      list.push({ fn, signal: opts?.signal });
+      const capture = opts === true || Boolean(opts?.capture);
+      list.push({ fn, capture, signal: opts?.signal });
       docListeners.set(type, list);
     },
-    removeEventListener(type, fn) {
+    removeEventListener(type, fn, opts) {
       const list = docListeners.get(type);
-      if (list) docListeners.set(type, list.filter((x) => x.fn !== fn));
+      const capture = opts === true || Boolean(opts?.capture);
+      if (list) docListeners.set(type, list.filter((x) => x.fn !== fn || x.capture !== capture));
     },
     dispatchEvent(rawEv) {
       const ev = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...rawEv, target: rawEv.target ?? body };
       for (const entry of [...(docListeners.get(ev.type) ?? [])]) {
-        if (!entry.signal?.aborted) entry.fn(ev);
+        if (entry.capture && !entry.signal?.aborted) entry.fn(ev);
+      }
+      for (const entry of [...(docListeners.get(ev.type) ?? [])]) {
+        if (!entry.capture && !entry.signal?.aborted) entry.fn(ev);
       }
       return ev;
     },
@@ -817,12 +1097,16 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
   };
   const win = {
     document: doc,
+    innerWidth: 1024,
+    innerHeight: 768,
+    scrollX: 0,
+    scrollY: 0,
     getSelection: () => ({
       isCollapsed: !state.selectionText,
       toString: () => state.selectionText,
     }),
     matchMedia: (q) => ({ matches: q.includes('prefers-reduced-motion') ? state.reducedMotion : false }),
-    getComputedStyle: () => ({ direction: state.direction }),
+    getComputedStyle: () => ({ direction: state.direction, display: 'block' }),
     addEventListener: () => {},
     removeEventListener: () => {},
   };
@@ -831,6 +1115,11 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
     runInNewContext(code, {
       window: win,
       document: doc,
+      location: { pathname: '/test-diagram' },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      NodeFilter: { SHOW_TEXT: 4 },
+      Event: class Event { constructor(type) { this.type = type; } },
+      getComputedStyle: win.getComputedStyle,
       setTimeout: (fn) => { const id = nextTimer++; timeouts.set(id, fn); return id; },
       clearTimeout: (id) => { timeouts.delete(id); },
       setInterval: (fn) => { const id = nextTimer++; intervals.set(id, fn); return id; },
@@ -841,7 +1130,7 @@ function createDdHarness({ reducedMotion = false, direction = 'ltr', selectionTe
     for (const fn of [...intervals.values()]) fn();
   };
 
-  return { makeEl, body, doc, win, state, setRemark, run, intervals, timeouts, tickIntervals };
+  return { makeEl, body, doc, win, state, setRemark, run, intervals, timeouts, tickIntervals, remarkBtn };
 }
 
 test('diagram runtime: rendered diagram page includes DD_JS and pins its hash in CSP; non-diagram omits DD_JS', () => {
@@ -1104,6 +1393,46 @@ test('diagram runtime: idle steps Escape yields to explore, remark popover block
   h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: remarkChild });
   assert.equal(nodeA.getAttribute('aria-pressed'), 'false', 'hidden .am-remark-pop no longer blocks Escape');
 
+  // Real listener-order race: remark.js registers its document Escape listener before DD_JS.
+  const race = createDdHarness();
+  const raceNode = race.makeEl('div', { class: 'am-dd-node', 'data-dd-node': 'api', tabindex: '0', text: 'API' });
+  const raceOther = race.makeEl('div', { class: 'am-dd-node', 'data-dd-node': 'db', tabindex: '0', text: 'DB' });
+  const raceRoot = race.makeEl('div', { class: 'am-dd', 'data-dd-explore': '' }, [raceNode, raceOther]);
+  const raceMain = race.makeEl('main', {}, [raceRoot]);
+  race.body.append(raceMain);
+
+  const readRuntime = (file) => readFileSync(new URL(`../src/runtime/${file}`, import.meta.url), 'utf8');
+  const unexport = (src) => src.replace(/^export /gm, '');
+  const remarkBundle = [
+    '(() => {',
+    unexport(readRuntime('math-text.js')),
+    readRuntime('state-sync.js'),
+    unexport(readRuntime('remark-text.js')),
+    readRuntime('remark.js'),
+    '})();',
+  ].join('\n');
+  race.run(`${remarkBundle}\n${assets.DD_JS}`);
+
+  raceNode.dispatchEvent({ type: 'click' });
+  assert.equal(raceNode.getAttribute('aria-pressed'), 'true', 'node pinned before remark popover opens');
+  assert.equal(raceOther.classList.contains('is-dimmed'), true);
+
+  race.remarkBtn.dispatchEvent({ type: 'click' });
+  raceNode.dispatchEvent({ type: 'click' });
+  const livePop = race.doc.querySelector('.am-remark-pop');
+  assert.ok(livePop && !livePop.hidden, 'remark.js opened .am-remark-pop over pinned node');
+
+  // First Escape closes .am-remark-pop (which runs before DD_JS bubble handler) without clearing explore pin.
+  race.doc.activeElement.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(livePop.hidden, true, 'first Escape closes .am-remark-pop');
+  assert.equal(raceNode.getAttribute('aria-pressed'), 'true', 'first Escape preserves explore pin despite remark.js closing popover first');
+  assert.equal(raceOther.classList.contains('is-dimmed'), true);
+
+  // Second Escape clears explore pin.
+  race.doc.activeElement.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(raceNode.getAttribute('aria-pressed'), 'false', 'second Escape clears explore pin');
+  assert.equal(raceOther.classList.contains('is-dimmed'), false);
+
   // Hover and focus previews are suppressed in Remark mode.
   h.setRemark(true);
   nodeA.dispatchEvent({ type: 'pointerenter', pointerType: 'mouse' });
@@ -1223,16 +1552,31 @@ function matchesSelector(el, sel) {
       rest = rest.slice(tagMatch[0].length);
       continue;
     }
-    const classMatch = rest.match(/^\.([\w-]+)/);
-    if (classMatch) {
-      if (!el.classList.contains(classMatch[1])) return false;
-      rest = rest.slice(classMatch[0].length);
+    const classMatches = rest.match(/^\.([\w-]+)/);
+    if (classMatches) {
+      if (!el.classList.contains(classMatches[1])) return false;
+      rest = rest.slice(classMatches[0].length);
       continue;
     }
-    const attrMatch = rest.match(/^\[([^\]=~|^$*]+)(?:="([^"]*)")?\]/);
+    const idMatch = rest.match(/^#([\w-]+)/);
+    if (idMatch) {
+      if (el.getAttribute('id') !== idMatch[1]) return false;
+      rest = rest.slice(idMatch[0].length);
+      continue;
+    }
+    const attrMatch = rest.match(/^\[([^\]=~|^$*]+)(?:([~|^$*]?=)"([^"]*)")?\]/);
     if (attrMatch) {
-      if (!el.hasAttribute(attrMatch[1])) return false;
-      if (attrMatch[2] !== undefined && el.getAttribute(attrMatch[1]) !== attrMatch[2]) return false;
+      const [, name, op, val] = attrMatch;
+      if (!el.hasAttribute(name)) return false;
+      if (op) {
+        const actual = el.getAttribute(name) ?? '';
+        if (op === '=' && actual !== val) return false;
+        if (op === '*=' && !actual.includes(val)) return false;
+        if (op === '~=' && !actual.split(/\s+/).includes(val)) return false;
+        if (op === '^=' && !actual.startsWith(val)) return false;
+        if (op === '$=' && !actual.endsWith(val)) return false;
+        if (op === '|=' && actual !== val && !actual.startsWith(`${val}-`)) return false;
+      }
       rest = rest.slice(attrMatch[0].length);
       continue;
     }

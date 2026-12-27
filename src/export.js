@@ -18,10 +18,11 @@ const SETTLE_MS = 400;              // web fonts and the sheet planner need a be
 // screen-media list, plus the remark popover, new-version notice and table controls / sort indicators, which only @media print hides.
 const CHROME_CSS = `.am-width-handle, .am-width-panel, .am-width-trigger,
 .am-toolbar, .am-reply, .am-reply-bar, .am-comment, .am-comment-btn, .am-remark-pop,
-.am-update, .am-btn--update, .am-btn--export, .am-export, .am-lightbox, .am-image-lightbox, .am-code-copy, .am-diagram-expand, .am-toc, .am-delta-switch, .am-table-controls, [data-dd-ui], [data-dd-reset] {
+.am-update, .am-btn--update, .am-btn--export, .am-export, .am-lightbox, .am-image-lightbox, .am-code-copy, .am-diagram-expand, .am-toc, .am-delta-switch, .am-table-controls, [data-dd-ui]:not(.am-dd), [data-dd-reset] {
   display: none !important;
 }
-.am-dd .is-dimmed, .am-dd .is-step-dim { opacity: 1 !important; }
+.am-dd, .am-dd-plot { overflow: visible !important; overflow-x: visible !important; }
+.am-dd .is-dimmed, .am-dd .is-step-dim { opacity: 1 !important; transition: none !important; }
 .am-table-sort::after { content: none !important; }
 .am-head::before { display: none !important; }`;
 

@@ -288,7 +288,7 @@
   };
   btn.addEventListener('click', () => setMode(btn.getAttribute('aria-pressed') !== 'true'));
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') close(true);
+    if (e.key === 'Escape' && !pop.hidden) close(true);
   });
   // A click outside the popover closes it; the same click may then start another mark.
   document.addEventListener('click', (e) => {

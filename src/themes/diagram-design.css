@@ -495,19 +495,19 @@
 .am-dd .is-dimmed,
 .am-dd .is-step-dim { opacity: 0.28; }
 .am-dd .is-filtered { display: none; }
-.am-dd .is-active,
-.am-dd [data-dd-node][aria-pressed="true"],
-.am-dd [data-dd-detail].is-selected,
-.am-dd .is-step-active {
+.am-dd .is-active:not(.am-mark),
+.am-dd [data-dd-node][aria-pressed="true"]:not(.am-mark),
+.am-dd [data-dd-detail].is-selected:not(.am-mark),
+.am-dd .is-step-active:not(.am-mark) {
   border-color: var(--accent);
   background: var(--accent-bg);
 }
 .am-dd .am-dd-wires .is-active { --edge-color: var(--accent); }
-.am-dd .am-dd-wires :is(.is-active, .is-active :is(path, line, polyline)) {
+.am-dd .am-dd-wires :is(:is(path, line, polyline).is-active, g.is-active :is(path, line, polyline):not(marker *)) {
   stroke: var(--accent);
   stroke-width: 2;
 }
-.am-dd .am-dd-wires :is(.is-active polygon, polygon.is-active, marker.is-active polygon) {
+.am-dd .am-dd-wires :is(g.is-active polygon, polygon.is-active, marker.is-active :is(path, polygon)) {
   fill: var(--accent);
 }
 
@@ -520,6 +520,8 @@
   background: var(--mark-bg);
   border-radius: 1px;
 }
+.am-dd table.am-mark,
+table.am-dd.am-mark { background: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .am-dd-node,
@@ -534,8 +536,13 @@
 }
 
 @media print {
-  [data-dd-ui],
+  [data-dd-ui]:not(.am-dd),
   [data-dd-reset] { display: none !important; }
+  .am-dd,
+  .am-dd-plot {
+    overflow: visible !important;
+    overflow-x: visible !important;
+  }
   .am-dd .is-dimmed,
-  .am-dd .is-step-dim { opacity: 1 !important; }
+  .am-dd .is-step-dim { opacity: 1 !important; transition: none !important; }
 }

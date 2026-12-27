@@ -3,11 +3,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connect, devtoolsUrl, findChrome } from '../src/video/export.js';
+import { renderDoc } from '../src/render.js';
+import { writePngSlices } from '../src/export.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CHROME = findChrome();
@@ -388,4 +390,328 @@ test('diagram browser: keyboard Remark mode opens popover on Enter/Space for [da
   assert.equal(result.dbBg, result.expectedErrBg);
   assert.notEqual(result.dbBg, result.gwBg);
   assert.equal(result.tabindexAfterExit, '0');
+});
+
+test('diagram browser: remark popover Escape preserves explore pin on first press, clears on second, and preserves .am-mark on pinned/selected/table', { skip: SKIP }, async () => {
+  const extraFile = join(tmp, 'mark-escape.html');
+  const draft = `---
+title: Remark Mark & Escape
+lang: en
+---
+## A Diagram
+\`\`\`diagram
+<div class="am-dd" data-dd-explore>
+  <div class="am-dd-stage">
+    <div class="am-dd-node" data-dd-node="gw" tabindex="0">Gateway</div>
+    <div class="am-dd-node am-dd-node--accent" data-dd-node="api" tabindex="0">API Router</div>
+  </div>
+  <dl class="am-dd-details">
+    <div class="am-dd-detail" data-dd-detail="api"><dt>API Router</dt><dd>Routes calls.</dd></div>
+  </dl>
+  <table>
+    <thead><tr><th>Service</th><th>Port</th></tr></thead>
+    <tbody><tr><td>API</td><td>443</td></tr></tbody>
+  </table>
+</div>
+\`\`\`
+`;
+  writeFileSync(extraFile, renderDoc(draft).html);
+  await load(extraFile);
+  await evaluate('localStorage.clear()');
+  await load(extraFile);
+  assert.deepEqual(await evaluate('window.__errors'), []);
+
+  // Pin node, open remark popover on it, then verify first Escape closes popover while keeping pin.
+  await evaluate(`(() => {
+    document.querySelector('[data-dd-node="api"]').click();
+    document.querySelector('.am-btn--remark').click();
+    document.querySelector('[data-dd-node="api"]').click();
+  })()`);
+  const popOpen = await evaluate('!document.querySelector(".am-remark-pop").hidden && document.querySelector("[data-dd-node=\\"api\\"]").getAttribute("aria-pressed") === "true"');
+  assert.equal(popOpen, true, 'remark popover opened while api node is pinned');
+
+  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+
+  const afterFirstEsc = await evaluate(`(() => ({
+    popHidden: document.querySelector('.am-remark-pop').hidden,
+    apiPressed: document.querySelector('[data-dd-node="api"]').getAttribute('aria-pressed'),
+    dimmedCount: document.querySelectorAll('.am-dd .is-dimmed').length,
+  }))()`);
+  assert.equal(afterFirstEsc.popHidden, true, 'first Escape closed .am-remark-pop');
+  assert.equal(afterFirstEsc.apiPressed, 'true', 'first Escape kept explore pin intact');
+  assert.ok(afterFirstEsc.dimmedCount > 0, 'first Escape kept explore dimming intact');
+
+  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+
+  const afterSecondEsc = await evaluate(`(() => ({
+    apiPressed: document.querySelector('[data-dd-node="api"]').getAttribute('aria-pressed'),
+    dimmedCount: document.querySelectorAll('.am-dd .is-dimmed').length,
+  }))()`);
+  assert.equal(afterSecondEsc.apiPressed, 'false', 'second Escape cleared explore pin');
+  assert.equal(afterSecondEsc.dimmedCount, 0, 'second Escape cleared explore dimming');
+
+  // Mark pinned node, selected detail, and table inside .am-dd and verify computed styles.
+  const styles = await evaluate(`(async () => {
+    const pop = document.querySelector('.am-remark-pop');
+    const markEl = (el, kind) => {
+      el.click();
+      [...pop.querySelectorAll('.am-remark-kind')].find((b) => b.dataset.kind === kind).click();
+      pop.querySelector('.am-btn').click();
+    };
+    const apiNode = document.querySelector('[data-dd-node="api"]');
+    const apiDetail = document.querySelector('[data-dd-detail="api"]');
+    const tbl = document.querySelector('.am-dd table');
+    markEl(apiNode, 'keep');
+    markEl(apiDetail, 'suggestion');
+    markEl(tbl, 'keep');
+    document.querySelector('.am-btn--remark').click();
+    apiNode.click();
+
+    await new Promise((r) => setTimeout(r, 200));
+    const probe = (borderVar, bgVar) => {
+      const d = document.createElement('div');
+      d.style.borderLeft = \`3px solid var(\${borderVar})\`;
+      d.style.background = \`var(\${bgVar})\`;
+      document.querySelector('.am-dd').append(d);
+      const cs = getComputedStyle(d);
+      const out = { border: cs.borderLeftColor, bg: cs.backgroundColor };
+      d.remove();
+      return out;
+    };
+    const ok = probe('--ok', '--ok-bg');
+    const warn = probe('--warn', '--warn-bg');
+    const nodeCs = getComputedStyle(apiNode);
+    const detailCs = getComputedStyle(apiDetail);
+    const tblCs = getComputedStyle(tbl);
+    return {
+      ok,
+      warn,
+      nodePinned: apiNode.getAttribute('aria-pressed'),
+      nodeBorderWidth: nodeCs.borderLeftWidth,
+      nodeBorderColor: nodeCs.borderLeftColor,
+      nodeBg: nodeCs.backgroundColor,
+      detailSelected: apiDetail.classList.contains('is-selected'),
+      detailBorderWidth: detailCs.borderLeftWidth,
+      detailBorderColor: detailCs.borderLeftColor,
+      detailBg: detailCs.backgroundColor,
+      tblMarked: tbl.classList.contains('am-mark'),
+      tblBorderWidth: tblCs.borderLeftWidth,
+      tblBorderColor: tblCs.borderLeftColor,
+      tblBg: tblCs.backgroundColor,
+    };
+  })()`);
+
+  assert.equal(styles.nodePinned, 'true');
+  assert.equal(styles.nodeBorderWidth, '3px');
+  assert.equal(styles.nodeBorderColor, styles.ok.border);
+  assert.equal(styles.nodeBg, styles.ok.bg);
+  assert.equal(styles.detailSelected, true);
+  assert.equal(styles.detailBorderWidth, '3px');
+  assert.equal(styles.detailBorderColor, styles.warn.border);
+  assert.equal(styles.detailBg, styles.warn.bg);
+  assert.equal(styles.tblMarked, true);
+  assert.equal(styles.tblBorderWidth, '3px');
+  assert.equal(styles.tblBorderColor, styles.ok.border);
+  assert.equal(styles.tblBg, 'rgba(0, 0, 0, 0)');
+});
+
+test('diagram browser: active SVG wire group styles path only without leaking stroke onto polygon/text and fills marker path', { skip: SKIP }, async () => {
+  const svgFile = join(tmp, 'wires-svg.html');
+  const draft = `---
+title: SVG Wires
+lang: en
+---
+## A Wires
+\`\`\`diagram
+<div class="am-dd" data-dd-explore>
+  <div class="am-dd-stage am-dd-stage--coords">
+    <svg class="am-dd-wires" aria-hidden="true" viewBox="0 0 600 120">
+      <defs>
+        <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto" data-dd-from="gw" data-dd-to="api">
+          <path d="M0,0 L6,3 L0,6 Z"/>
+        </marker>
+      </defs>
+      <g data-dd-from="gw" data-dd-to="api">
+        <path d="M120 60 L260 60" marker-end="url(#arrow)"/>
+        <polygon points="260,60 250,55 250,65"/>
+        <text x="190" y="50">HTTP</text>
+      </g>
+    </svg>
+    <div class="am-dd-node" data-dd-node="gw" tabindex="0">Gateway</div>
+    <div class="am-dd-node" data-dd-node="api" tabindex="0">API</div>
+  </div>
+</div>
+\`\`\`
+`;
+  writeFileSync(svgFile, renderDoc(draft).html);
+  await load(svgFile);
+  assert.deepEqual(await evaluate('window.__errors'), []);
+
+  const res = await evaluate(`(() => {
+    document.querySelector('[data-dd-node="gw"]').click();
+    const probe = document.createElement('div');
+    probe.style.color = 'var(--accent)';
+    document.querySelector('.am-dd').append(probe);
+    const accent = getComputedStyle(probe).color;
+    probe.remove();
+
+    const g = document.querySelector('.am-dd-wires g');
+    const path = g.querySelector('path');
+    const poly = g.querySelector('polygon');
+    const text = g.querySelector('text');
+    const marker = document.querySelector('.am-dd-wires marker');
+    const markerPath = marker.querySelector('path');
+    const pathCs = getComputedStyle(path);
+    const polyCs = getComputedStyle(poly);
+    const textCs = getComputedStyle(text);
+    const markerPathCs = getComputedStyle(markerPath);
+    return {
+      accent,
+      gActive: g.classList.contains('is-active'),
+      markerActive: marker.classList.contains('is-active'),
+      pathStroke: pathCs.stroke,
+      pathWidth: pathCs.strokeWidth,
+      polyFill: polyCs.fill,
+      polyStroke: polyCs.stroke,
+      textStroke: textCs.stroke,
+      textWidth: textCs.strokeWidth,
+      markerPathFill: markerPathCs.fill,
+      markerPathWidth: markerPathCs.strokeWidth,
+    };
+  })()`);
+
+  assert.equal(res.gActive, true);
+  assert.equal(res.markerActive, true);
+  assert.equal(res.pathStroke, res.accent);
+  assert.equal(res.pathWidth, '2px');
+  assert.equal(res.polyFill, res.accent);
+  assert.equal(res.polyStroke, 'none');
+  assert.equal(res.textStroke, 'none');
+  assert.notEqual(res.textWidth, '2px');
+  assert.equal(res.markerPathFill, res.accent);
+  assert.notEqual(res.markerPathWidth, '2px');
+});
+
+test('diagram browser: clipboard rasterize and writePngSlices keep root[data-dd-ui], hide child controls, restore opacity, and unclip .am-dd/.am-dd-plot', { skip: SKIP }, async () => {
+  const expFile = join(tmp, 'dd-export.html');
+  const draft = `---
+title: Diagram Export
+lang: en
+---
+## A Tabs & Plot
+\`\`\`diagram
+<div class="am-dd" data-dd-tabs data-dd-ui hidden>
+  <div class="am-dd-tabs" role="tablist">
+    <button class="am-dd-tab" type="button" role="tab" data-dd-tab="a" aria-selected="true">Plot</button>
+    <button class="am-dd-tab" type="button" role="tab" data-dd-tab="b" aria-selected="false">Notes</button>
+  </div>
+  <div class="am-dd-tab-panel" data-dd-tab-panel="a">
+    <div class="am-dd-plot">
+      <svg viewBox="0 0 1400 80" width="1400" height="80"><rect width="1400" height="80" fill="currentColor"/></svg>
+    </div>
+    <div class="am-dd-card">Plot summary</div>
+  </div>
+  <div class="am-dd-tab-panel" data-dd-tab-panel="b" hidden>Panel B</div>
+</div>
+\`\`\`
+## B Explore
+\`\`\`diagram
+<div class="am-dd" data-dd-explore>
+  <div class="am-dd-toolbar" data-dd-ui hidden>
+    <button type="button" data-dd-reset>Reset</button>
+  </div>
+  <div class="am-dd-stage">
+    <div class="am-dd-node" data-dd-node="gw" tabindex="0">Gateway</div>
+    <div class="am-dd-node" data-dd-node="db" tabindex="0">Database</div>
+  </div>
+</div>
+\`\`\`
+`;
+  writeFileSync(expFile, renderDoc(draft).html);
+  await load(expFile);
+  assert.deepEqual(await evaluate('window.__errors'), []);
+
+  const clip = await evaluate(`(async () => {
+    const rootWithUi = document.querySelector('.am-dd[data-dd-tabs][data-dd-ui]');
+    const initiallyShown = !rootWithUi.hidden;
+    document.querySelector('[data-dd-node="gw"]').click();
+
+    let svgSrc = null;
+    let captured = null;
+    const origSrc = Object.getOwnPropertyDescriptor(Image.prototype, 'src');
+    Object.defineProperty(Image.prototype, 'src', {
+      set(val) {
+        if (typeof val === 'string' && val.startsWith('data:image/svg+xml')) svgSrc = decodeURIComponent(val.split(',')[1]);
+        origSrc.set.call(this, val);
+      },
+      get() { return origSrc.get.call(this); },
+      configurable: true,
+    });
+    try {
+      Object.defineProperty(navigator.clipboard, 'write', { configurable: true, value: async (items) => { captured = items; } });
+    } catch {
+      navigator.clipboard.write = async (items) => { captured = items; };
+    }
+    document.querySelector('[data-export="copy"]').click();
+    for (let i = 0; i < 200 && (!captured || !svgSrc); i++) await new Promise((r) => setTimeout(r, 50));
+    Object.defineProperty(Image.prototype, 'src', origSrc);
+
+    const blob = captured ? await captured[0].getType('image/png') : null;
+    const buf = blob ? new Uint8Array(await blob.arrayBuffer()) : [];
+    const doc = svgSrc ? new DOMParser().parseFromString(svgSrc, 'image/svg+xml') : null;
+    return {
+      initiallyShown,
+      png: buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47,
+      hasRootUi: Boolean(doc?.querySelector('.am-dd[data-dd-tabs][data-dd-ui]')),
+      hasChildUi: Boolean(doc?.querySelector('.am-dd-toolbar[data-dd-ui]')),
+      hasReset: Boolean(doc?.querySelector('[data-dd-reset]')),
+      dbOpacity: doc?.querySelector('[data-dd-node="db"]')?.style?.opacity ?? null,
+      ddOverflow: doc?.querySelector('.am-dd')?.style?.overflow ?? null,
+      plotOverflow: doc?.querySelector('.am-dd-plot')?.style?.overflow ?? null,
+    };
+  })()`);
+
+  assert.equal(clip.initiallyShown, true);
+  assert.equal(clip.png, true);
+  assert.equal(clip.hasRootUi, true);
+  assert.equal(clip.hasChildUi, false);
+  assert.equal(clip.hasReset, false);
+  assert.equal(clip.dbOpacity, '1');
+  assert.equal(clip.ddOverflow, 'visible');
+  assert.equal(clip.plotOverflow, 'visible');
+
+  const pngDir = join(tmp, 'dd-pngs');
+  const slices = await writePngSlices({ page: send, evaluate }, expFile, pngDir);
+  assert.ok(slices.length >= 1, 'writePngSlices wrote at least one PNG slice');
+  const bytes = readFileSync(slices[0]);
+  assert.deepEqual([...bytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+
+  const pngDom = await evaluate(`(() => {
+    const rootUi = document.querySelector('.am-dd[data-dd-tabs][data-dd-ui]');
+    const childUi = document.querySelector('.am-dd-toolbar[data-dd-ui]');
+    const resetBtn = document.querySelector('[data-dd-reset]');
+    const dbNode = document.querySelector('[data-dd-node="db"]');
+    const plot = document.querySelector('.am-dd-plot');
+    return {
+      rootUiDisplay: getComputedStyle(rootUi).display,
+      childUiDisplay: getComputedStyle(childUi).display,
+      resetDisplay: getComputedStyle(resetBtn).display,
+      dbOpacity: getComputedStyle(dbNode).opacity,
+      rootOverflow: getComputedStyle(rootUi).overflow,
+      rootOverflowX: getComputedStyle(rootUi).overflowX,
+      plotOverflow: getComputedStyle(plot).overflow,
+      plotOverflowX: getComputedStyle(plot).overflowX,
+    };
+  })()`);
+
+  assert.notEqual(pngDom.rootUiDisplay, 'none');
+  assert.equal(pngDom.childUiDisplay, 'none');
+  assert.equal(pngDom.resetDisplay, 'none');
+  assert.equal(pngDom.dbOpacity, '1');
+  assert.equal(pngDom.rootOverflow, 'visible');
+  assert.equal(pngDom.rootOverflowX, 'visible');
+  assert.equal(pngDom.plotOverflow, 'visible');
+  assert.equal(pngDom.plotOverflowX, 'visible');
 });
