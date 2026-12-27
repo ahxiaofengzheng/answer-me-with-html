@@ -256,7 +256,7 @@
   // The keyboard picks too: while the mode is on, every block takes focus with Tab, and Enter or Space opens its popover. A block
   // that already had a tabindex keeps it; only the ones the mode added lose it again.
   const pickKey = (e) => {
-    if ((e.key !== 'Enter' && e.key !== ' ') || e.ctrlKey || e.metaKey || e.altKey || !e.target.hasAttribute?.('data-am-pick')) return;
+    if ((e.key !== 'Enter' && e.key !== ' ') || e.ctrlKey || e.metaKey || e.altKey || !e.target?.closest || blockAt(e.target) !== e.target) return;
     e.preventDefault();
     open(e.target);
   };

@@ -228,7 +228,7 @@ test('diagram browser: remark mode targets .am-dd-node without explore pinning, 
   await load();
   assert.deepEqual(await evaluate('window.__errors'), []);
 
-  const result = await evaluate(`(() => {
+  const result = await evaluate(`(async () => {
     const remarkBtn = document.querySelector('.am-btn--remark');
     const pop = document.querySelector('.am-remark-pop');
     const shown = (el) => !el.hidden && getComputedStyle(el).display !== 'none';
@@ -256,6 +256,21 @@ test('diagram browser: remark mode targets .am-dd-node without explore pinning, 
     [...pop.querySelectorAll('.am-remark-kind')].find((b) => b.dataset.kind === 'keep').click();
     pop.querySelector('.am-btn').click();
 
+    await new Promise((r) => setTimeout(r, 250));
+    const apiCs = getComputedStyle(apiNode);
+    const unmarkedNodeCs = getComputedStyle(document.querySelector('[data-dd-node="gw"]'));
+    const gwDetailCs = getComputedStyle(document.querySelector('[data-dd-detail="gw"]'));
+    const unmarkedDetailCs = getComputedStyle(document.querySelector('[data-dd-detail="api"]'));
+
+    const probe = document.createElement('div');
+    probe.style.borderLeft = '3px solid var(--ok)';
+    probe.style.background = 'var(--ok-bg)';
+    document.querySelector('.am-dd').append(probe);
+    const okCs = getComputedStyle(probe);
+    const expectedOkBg = okCs.backgroundColor;
+    const expectedOkBorder = okCs.borderLeftColor;
+    probe.remove();
+
     document.querySelector('[data-am="reply"]').click();
     const reply = document.querySelector('dialog.am-reply textarea').value;
 
@@ -266,6 +281,14 @@ test('diagram browser: remark mode targets .am-dd-node without explore pinning, 
       titleMarked: apiTitle.classList.contains('am-mark'),
       detailMarked: document.querySelector('[data-dd-detail="gw"]').classList.contains('am-mark'),
       dtMarked: gwDt.classList.contains('am-mark'),
+      apiBorderLeftWidth: apiCs.borderLeftWidth,
+      unmarkedNodeBorderLeftWidth: unmarkedNodeCs.borderLeftWidth,
+      detailBorderLeftWidth: gwDetailCs.borderLeftWidth,
+      detailBorderLeftColor: gwDetailCs.borderLeftColor,
+      detailBg: gwDetailCs.backgroundColor,
+      unmarkedDetailBg: unmarkedDetailCs.backgroundColor,
+      expectedOkBorder,
+      expectedOkBg,
       reply,
     };
   })()`);
@@ -278,8 +301,91 @@ test('diagram browser: remark mode targets .am-dd-node without explore pinning, 
   assert.equal(result.titleMarked, false);
   assert.equal(result.detailMarked, true);
   assert.equal(result.dtMarked, false);
+  assert.equal(result.apiBorderLeftWidth, '3px');
+  assert.equal(result.unmarkedNodeBorderLeftWidth, '1px');
+  assert.equal(result.detailBorderLeftWidth, '3px');
+  assert.equal(result.detailBorderLeftColor, result.expectedOkBorder);
+  assert.equal(result.detailBg, result.expectedOkBg);
+  assert.notEqual(result.detailBg, result.unmarkedDetailBg);
   assert.match(result.reply, /## Remarks/);
   assert.match(result.reply, /API Router/);
   assert.match(result.reply, /Should this validate JWT expiry\?/);
   assert.match(result.reply, /Gateway/);
+});
+
+test('diagram browser: keyboard Remark mode opens popover on Enter/Space for [data-dd-node], applies .am-mark styles, and keeps tabindex', { skip: SKIP }, async () => {
+  await load();
+  await evaluate('localStorage.clear()');
+  await load();
+  assert.deepEqual(await evaluate('window.__errors'), []);
+
+  const result = await evaluate(`(async () => {
+    const remarkBtn = document.querySelector('.am-btn--remark');
+    const pop = document.querySelector('.am-remark-pop');
+    const shown = (el) => !el.hidden && getComputedStyle(el).display !== 'none';
+    const dbNode = document.querySelector('[data-dd-node="db"]');
+    const gwNode = document.querySelector('[data-dd-node="gw"]');
+
+    remarkBtn.click();
+    dbNode.focus();
+    const dimmedOnFocus = document.querySelectorAll('.am-dd .is-dimmed').length;
+
+    dbNode.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    const enterOpened = shown(pop);
+    const enterPinned = dbNode.getAttribute('aria-pressed');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    const escClosed = !shown(pop);
+
+    dbNode.focus();
+    dbNode.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    const spaceOpened = shown(pop);
+    const spacePinned = dbNode.getAttribute('aria-pressed');
+
+    [...pop.querySelectorAll('.am-remark-kind')].find((b) => b.dataset.kind === 'concern').click();
+    pop.querySelector('textarea').value = 'Check backup retention';
+    pop.querySelector('.am-btn').click();
+
+    await new Promise((r) => setTimeout(r, 250));
+    const dbCs = getComputedStyle(dbNode);
+    const gwCs = getComputedStyle(gwNode);
+    const probe = document.createElement('div');
+    probe.style.borderLeft = '3px solid var(--err)';
+    probe.style.background = 'var(--err-bg)';
+    document.querySelector('.am-dd').append(probe);
+    const errCs = getComputedStyle(probe);
+    const expectedErrBorder = errCs.borderLeftColor;
+    const expectedErrBg = errCs.backgroundColor;
+    probe.remove();
+
+    remarkBtn.click();
+    return {
+      dimmedOnFocus,
+      enterOpened,
+      enterPinned,
+      escClosed,
+      spaceOpened,
+      spacePinned,
+      dbMarked: dbNode.classList.contains('am-mark'),
+      dbBorderWidth: dbCs.borderLeftWidth,
+      dbBorderColor: dbCs.borderLeftColor,
+      dbBg: dbCs.backgroundColor,
+      gwBg: gwCs.backgroundColor,
+      expectedErrBorder,
+      expectedErrBg,
+      tabindexAfterExit: dbNode.getAttribute('tabindex'),
+    };
+  })()`);
+
+  assert.equal(result.dimmedOnFocus, 0);
+  assert.equal(result.enterOpened, true);
+  assert.equal(result.enterPinned, 'false');
+  assert.equal(result.escClosed, true);
+  assert.equal(result.spaceOpened, true);
+  assert.equal(result.spacePinned, 'false');
+  assert.equal(result.dbMarked, true);
+  assert.equal(result.dbBorderWidth, '3px');
+  assert.equal(result.dbBorderColor, result.expectedErrBorder);
+  assert.equal(result.dbBg, result.expectedErrBg);
+  assert.notEqual(result.dbBg, result.gwBg);
+  assert.equal(result.tabindexAfterExit, '0');
 });

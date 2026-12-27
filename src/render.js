@@ -337,7 +337,7 @@ const hasImageTag = (html) => [...html.matchAll(TAG_OR_COMMENT)].some((m) => m[1
 export const hasChart = (html) => html.includes('class="am-diagram am-chart"');
 
 // An interactive HTML diagram (src/components/diagram.js) needs diagram-design.css only when rendered.
-export const hasDiagramDesign = (html) => /\bclass="[^"]*\bam-dd\b/.test(html);
+export const hasDiagramDesign = (html) => /(?:^|[\s/])class\s*=\s*(?:"(?:[^"]*\s)?am-dd(?:\s[^"]*)?"|'(?:[^']*\s)?am-dd(?:\s[^']*)?')/i.test(html);
 
 // A flow node with a subtitle needs its style.
 export const hasSubtitle = (html) => html.includes('class="am-node-sub"');

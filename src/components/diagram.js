@@ -5,8 +5,17 @@ import { ComponentError } from './error.js';
 const TOKEN_RE = /(<!--[\s\S]*?(?:-->|$))|(<!doctype(?=\s|>|$))|<(\/?)([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
 const ATTR_RE = /([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 const URL_FUNC_RE = /url\(\s*(['"]?)([\s\S]*?)\1\s*\)/gi;
-const ENTITY_RE = /&#x([0-9a-f]+);?|&#(\d+);?|&(tab|newline|colon);?/gi;
-const NAMED_ENTITIES = { tab: '\t', newline: '\n', colon: ':' };
+const ENTITY_RE = /&#x([0-9a-f]+);?|&#(\d+);?|&(tab|newline|colon|quot|apos|lpar|rpar|sol);?/gi;
+const NAMED_ENTITIES = {
+  tab: '\t',
+  newline: '\n',
+  colon: ':',
+  quot: '"',
+  apos: "'",
+  lpar: '(',
+  rpar: ')',
+  sol: '/',
+};
 
 const SHELL_TAGS = new Set(['html', 'head', 'body']);
 const STRUCTURAL_TAGS = new Set(['div', 'article', 'section', 'dl', 'table', 'ul', 'ol', 'details', 'button', 'fieldset', 'p', 'h3', 'h4']);
@@ -289,7 +298,7 @@ function mergeRootAttrs(rootTag, rawAttrs, prefix, wide) {
   let idInserted = false;
   const updated = rawAttrs.replace(ATTR_RE, (full, name, dq, sq, uq) => {
     if (name.toLowerCase() !== 'class') return full;
-    const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '';
+    const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
     const val = dq ?? sq ?? uq ?? '';
     const tokens = classTokens(val);
     if (wide && !tokens.includes('am-dd--wide')) tokens.push('am-dd--wide');

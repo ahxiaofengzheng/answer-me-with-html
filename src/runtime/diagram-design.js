@@ -5,7 +5,7 @@
   const PLAY_INTERVAL_MS = 1400;
   const INTERACTIVE_SEL = 'a, button, input, select, textarea, label, [contenteditable]';
   const FORM_SEL = 'input, textarea, select, [contenteditable]';
-  const ESC_BLOCK_SEL = 'dialog, .am-lightbox, .am-image-lightbox, .am-steps';
+  const ESC_BLOCK_SEL = 'dialog, .am-lightbox, .am-image-lightbox, .am-remark-pop, .am-steps';
 
   const roots = [...document.querySelectorAll('.am-dd')];
   if (!roots.length) return;
@@ -154,7 +154,7 @@
       const id = node.getAttribute('data-dd-node');
       if (!id) continue;
       node.addEventListener('pointerenter', (e) => {
-        if (e.pointerType === 'touch') return;
+        if (e.pointerType === 'touch' || isRemarkMode()) return;
         previewId = id;
         applySelection();
       });
@@ -165,6 +165,7 @@
         }
       });
       node.addEventListener('focus', () => {
+        if (isRemarkMode()) return;
         previewId = id;
         applySelection();
       });
@@ -407,8 +408,11 @@
           return true;
         }
         if (e.key === 'Escape') {
-          reset();
-          return true;
+          if (activeIndex >= 0 || timer !== null) {
+            reset();
+            return true;
+          }
+          return false;
         }
         return false;
       },
@@ -422,8 +426,11 @@
     for (const host of hosts) {
       const tabs = [...host.querySelectorAll('[data-dd-tab]')];
       if (!tabs.length) continue;
+      const keys = new Set(tabs.map((t) => t.getAttribute('data-dd-tab')));
       const localPanels = [...host.querySelectorAll('[data-dd-tab-panel]')];
-      const panels = localPanels.length ? localPanels : [...root.querySelectorAll('[data-dd-tab-panel]')];
+      const panels = localPanels.length
+        ? localPanels
+        : [...root.querySelectorAll('[data-dd-tab-panel]')].filter((panel) => keys.has(panel.getAttribute('data-dd-tab-panel')));
 
       const selectTab = (key, focus) => {
         for (const tab of tabs) {
@@ -446,6 +453,8 @@
     }
 
     if (!groups.length) return null;
+    for (const ui of root.querySelectorAll('[data-dd-ui]')) unhide(ui);
+    if (root.hasAttribute('data-dd-ui')) unhide(root);
     return {
       onClick(target) {
         const tab = target.closest?.('[data-dd-tab]');

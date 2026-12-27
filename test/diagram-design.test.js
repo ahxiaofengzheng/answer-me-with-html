@@ -188,6 +188,11 @@ test('diagram: guardrails reject forbidden markup and attributes with exact line
     { name: 'protocol-relative URL', body: '<div class="am-dd-node"><a href="//cdn.example.com/a">CDN</a></div>', line: 3 },
     { name: 'remote url() in style', body: '<div class="am-dd-node" style="background: url(http://example.com/bg.png)">A</div>', line: 3 },
     { name: 'entity-encoded url() in style', body: '<div class="am-dd-node" style="background: &#117;rl(https://example.com/a.png)">A</div>', line: 3 },
+    { name: 'entity-encoded &quot; url() in style', body: '<div class="am-dd-node" style="background: url(&quot;https://example.com/a.png&quot;)">A</div>', line: 3 },
+    { name: 'entity-encoded &apos; url() in style', body: '<div class="am-dd-node" style="background: url(&apos;https://example.com/a.png&apos;)">A</div>', line: 3 },
+    { name: 'entity-encoded &lpar;/&rpar;/&sol; url() in style', body: '<div class="am-dd-node" style="background: url&lpar;https&colon;&sol;&sol;example.com/a.png&rpar;">A</div>', line: 3 },
+    { name: 'entity-encoded uppercase &QUOT;/&SOL; url()', body: '<div class="am-dd-node" style="background: url(&QUOT;https&COLON;&SOL;&SOL;example.com/a.png&QUOT;)">A</div>', line: 3 },
+    { name: 'entity-encoded https href', body: '<div class="am-dd-node"><a href="https&colon;&sol;&sol;example.com/docs">Docs</a></div>', line: 3 },
     { name: 'img png', body: '<div class="am-dd-node">A<img src="shot.png"></div>', line: 3 },
     { name: 'img svg', body: '<div class="am-dd-node">A\n<img src="diagram.svg"></div>', line: 4 },
     { name: 'img data svg', body: '<div class="am-dd-node"><img src="data:image/svg+xml,<svg/>"></div>', line: 3 },
@@ -376,7 +381,30 @@ test('diagram css: pages with diagram include theme-mapped DD_CSS, interactive s
   const draft = ['## A Styled', '```diagram', VALID_BODY, '```'].join('\n');
   const { html } = renderDoc(draft);
   assert.equal(hasDiagramDesign('<div class="am-dd" id="am1"></div>'), true);
+  assert.equal(hasDiagramDesign("<div class='am-dd' id='am1'></div>"), true);
+  assert.equal(hasDiagramDesign('<div class="foo am-dd bar"></div>'), true);
+  assert.equal(hasDiagramDesign("<div class='foo am-dd bar'></div>"), true);
+  assert.equal(hasDiagramDesign('<div class="am-dd-node"></div>'), false);
+  assert.equal(hasDiagramDesign("<div class='am-dd-node'></div>"), false);
+  assert.equal(hasDiagramDesign('<div data-class="am-dd"></div>'), false);
   assert.equal(hasDiagramDesign('<div class="am-panel"></div>'), false);
+
+  const singleQuoted = renderDoc(["## A Single", '```diagram', "<div class='am-dd'><div class='am-dd-node'>SQ</div></div>", '```'].join('\n')).html;
+  assert.ok(singleQuoted.includes(DD_CSS.trim()), "single-quoted class='am-dd' embeds DD_CSS");
+  assert.ok(singleQuoted.includes(assets.DD_JS), "single-quoted class='am-dd' embeds DD_JS");
+
+  const unquotedWide = renderDoc(['## A Wide', '```diagram wide', '<div class=am-dd><div class="am-dd-node">UW</div></div>', '```'].join('\n')).html;
+  assert.match(unquotedWide, /<div class="am-dd am-dd--wide" id="am1">/);
+  assert.ok(unquotedWide.includes(DD_CSS.trim()), 'wide unquoted class=am-dd embeds DD_CSS');
+
+  const unquotedPlain = renderDoc(['## A Unquoted', '```diagram', '<div class=am-dd><div class="am-dd-node">UP</div></div>', '```'].join('\n')).html;
+  assert.match(unquotedPlain, /<div class="am-dd" id="am1">/);
+  assert.ok(unquotedPlain.includes(DD_CSS.trim()), 'plain unquoted class=am-dd embeds DD_CSS');
+
+  const rawNodeOnly = renderDoc('## A Raw Node\n```html\n<div class="am-dd-node">Not a diagram</div>\n```\n').html;
+  const rawNodeStyle = rawNodeOnly.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+  assert.doesNotMatch(rawNodeStyle, /\.am-dd\b/, 'raw class="am-dd-node" alone does not inject DD_CSS');
+  assert.ok(!rawNodeOnly.includes(assets.DD_JS), 'raw class="am-dd-node" alone does not inject DD_JS');
 
   const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
   assert.ok(styleBlock.includes('.am-dd'), 'rendered diagram page includes .am-dd styles');
@@ -410,6 +438,12 @@ test('diagram css: pages with diagram include theme-mapped DD_CSS, interactive s
   assert.match(printBlock, /\[data-dd-ui\][\s\S]*display:\s*none\s*!important/);
   assert.match(printBlock, /\[data-dd-reset\][\s\S]*display:\s*none\s*!important/);
   assert.match(printBlock, /\.am-dd\s+\.is-dimmed[\s\S]*\.am-dd\s+\.is-step-dim[\s\S]*opacity:\s*1\s*!important/);
+
+  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+\.is-active\s*\{[^}]*--edge-color:\s*var\(--accent\)/);
+  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(\.is-active,\s*\.is-active\s+:is\(path,\s*line,\s*polyline\)\)\s*\{[^}]*stroke:\s*var\(--accent\)[^}]*stroke-width:\s*2/);
+  assert.match(DD_CSS, /\.am-dd\s+\.am-dd-wires\s+:is\(\.is-active polygon,\s*polygon\.is-active,\s*marker\.is-active polygon\)\s*\{[^}]*fill:\s*var\(--accent\)/);
+
+  assert.match(DD_CSS, /\.am-dd\.am-mark,\s*\.am-dd\s+\.am-mark,\s*\.am-dd\s+\.am-dd-node--accent\.am-mark\s*\{[^}]*border-inline-start:\s*3px solid var\(--mark\);[^}]*padding-inline-start:\s*10px;[^}]*background:\s*var\(--mark-bg\);[^}]*border-radius:\s*1px;/);
 });
 
 test('diagram css: pages without diagram omit DD_CSS and match default pageCss', () => {
@@ -433,13 +467,25 @@ test('diagram css: diagram-design.css uses only defined type-scale tokens and no
   assert.deepEqual(pxFonts, [], 'DD_CSS must not hard-code px font sizes');
 });
 
-test('diagram css: inline-assets bundles DD_CSS and export CHROME_CSS hides [data-dd-ui]', () => {
+test('diagram css: inline-assets bundles DD_CSS and export hides [data-dd-ui]/[data-dd-reset], resets dimmed opacity, and unclips .am-dd', () => {
   const inlineAssetsSrc = readFileSync(new URL('../scripts/inline-assets.mjs', import.meta.url), 'utf8');
   assert.match(inlineAssetsSrc, /export const DD_CSS = \$\{JSON\.stringify\(read\('\.\.\/src\/themes\/diagram-design\.css'\)\)\};/);
 
   const exportSrc = readFileSync(new URL('../src/export.js', import.meta.url), 'utf8');
   const chromeCss = exportSrc.match(/const CHROME_CSS = `([\s\S]*?)`;/)?.[1] ?? '';
   assert.ok(chromeCss.includes('[data-dd-ui]'), 'CHROME_CSS hides [data-dd-ui]');
+  assert.ok(chromeCss.includes('[data-dd-reset]'), 'CHROME_CSS hides [data-dd-reset]');
+  assert.match(chromeCss, /\.am-dd\s+\.is-dimmed,\s*\.am-dd\s+\.is-step-dim\s*\{\s*opacity:\s*1\s*!important;\s*\}/);
+
+  const exportMenuSrc = readFileSync(new URL('../src/runtime/export-menu.js', import.meta.url), 'utf8');
+  const menuChrome = exportMenuSrc.match(/const CHROME = '([^']+)';/)?.[1] ?? '';
+  assert.ok(menuChrome.includes('[data-dd-ui]'), 'export-menu CHROME removes [data-dd-ui]');
+  assert.ok(menuChrome.includes('[data-dd-reset]'), 'export-menu CHROME removes [data-dd-reset]');
+  assert.match(exportMenuSrc, /clone\.querySelectorAll\('[^']*\.am-dd[^']*'\)/, 'export-menu resets .am-dd overflow');
+  const inlineIdx = exportMenuSrc.indexOf('inlineStyle(srcNodes[i], dstNodes[i]);');
+  const opacityIdx = exportMenuSrc.indexOf("dimmed.style.setProperty('opacity', '1', 'important');");
+  assert.ok(inlineIdx > 0 && opacityIdx > inlineIdx, 'export-menu resets .is-dimmed / .is-step-dim opacity after inlineStyle');
+  assert.match(exportMenuSrc, /hideComments\.textContent = '[^']*\[data-dd-ui\][^']*\[data-dd-reset\][^']*';/);
 });
 
 test('diagram scale: renderDoc keeps .am-dd-wires svg dimensions unchanged at scale 1.5', () => {
@@ -460,9 +506,12 @@ test('diagram scale: renderDoc keeps .am-dd-wires svg dimensions unchanged at sc
 });
 
 test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg only, and excludes .am-dd from lightbox', () => {
-  const makeSvg = (w, h) => {
+  const makeSvg = (w, h, { parentClass, className = '', role = null } = {}) => {
     const attrs = new Map([['width', String(w)], ['height', String(h)]]);
+    if (role) attrs.set('role', role);
     return {
+      parentClass,
+      className,
       viewBox: { baseVal: { width: w, height: h } },
       setAttribute: (k, v) => attrs.set(k, v),
       getAttribute: (k) => attrs.get(k),
@@ -486,8 +535,10 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
   };
 
   const ddBox = makeScroller();
-  const plotSvg = makeSvg(400, 200);
-  const wiresSvg = makeSvg(600, 300);
+  const plotSvg = makeSvg(400, 200, { parentClass: 'am-dd-plot' });
+  const wiresSvg = makeSvg(600, 300, { parentClass: 'am-dd-stage', className: 'am-dd-wires' });
+  const diagramSvg = makeSvg(300, 150, { parentClass: 'am-diagram', role: 'img' });
+  const svgs = [plotSvg, wiresSvg, diagramSvg];
   const listeners = {};
   const makeBtn = () => ({
     dataset: { min: '0.8', max: '1.5', step: '0.05' },
@@ -502,6 +553,15 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
   const scaleUp = makeBtn();
   const queried = [];
   const rootProps = new Map();
+  const matchesSvg = (svg, part) => {
+    if (part === '.am-dd-plot > svg') return svg.parentClass === 'am-dd-plot';
+    if (part === '.am-diagram:not(.am-lightbox-canvas) > svg:is([role="img"], [role="group"])') {
+      return svg.parentClass === 'am-diagram' && ['img', 'group'].includes(svg.getAttribute('role'));
+    }
+    if (part === '.am-dd-wires') return svg.className.split(/\s+/).includes('am-dd-wires');
+    if (part === '.am-dd svg' || part === '.am-dd-stage > svg') return svg.parentClass === 'am-dd-stage';
+    return false;
+  };
   const document = {
     documentElement: {
       style: { setProperty: (k, v) => rootProps.set(k, v) },
@@ -520,8 +580,9 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
     querySelectorAll(sel) {
       queried.push(sel);
       if (sel === '.am-diagram:not(.am-lightbox-canvas), .am-dd, .am-code, .am-annot-scroll') return [ddBox];
-      if (sel === '.am-diagram:not(.am-lightbox-canvas) > svg:is([role="img"], [role="group"]), .am-dd-plot > svg') return [plotSvg];
-      return [];
+      const parts = splitTopLevelSelectors(sel);
+      const hits = svgs.filter((svg) => parts.some((p) => matchesSvg(svg, p)));
+      return hits;
     },
   };
   const pageJs = readFileSync(new URL('../src/runtime/page.js', import.meta.url), 'utf8');
@@ -541,6 +602,8 @@ test('diagram runtime: page.js tracks .am-dd scroll cues, scales .am-dd-plot svg
 
   scaleUp.on_click();
   assert.equal(rootProps.get('--am-scale'), '1.05');
+  assert.equal(diagramSvg.getAttribute('width'), '315');
+  assert.equal(diagramSvg.getAttribute('height'), '158');
   assert.equal(plotSvg.getAttribute('width'), '420');
   assert.equal(plotSvg.getAttribute('height'), '210');
   assert.equal(wiresSvg.getAttribute('width'), '600');
@@ -1001,6 +1064,82 @@ test('diagram runtime: tabs mode toggles aria-selected, hidden panels, and suppo
   assert.equal(panelB.hidden, false);
 });
 
+test('diagram runtime: idle steps Escape yields to explore, remark popover blocks Escape, hover/focus previews respect remark mode, and tablists stay isolated', () => {
+  const h = createDdHarness();
+  const nextBtn = h.makeEl('button', { type: 'button', 'data-dd-step-action': 'next', text: 'Next' });
+  const nodeA = h.makeEl('div', { class: 'am-dd-node', 'data-dd-node': 'a', tabindex: '0', text: 'A' });
+  const nodeB = h.makeEl('div', { class: 'am-dd-node', 'data-dd-node': 'b', tabindex: '0', text: 'B' });
+  const step1 = h.makeEl('div', { class: 'am-dd-node', 'data-dd-step': '1', text: 'Step 1' });
+  const step2 = h.makeEl('div', { class: 'am-dd-node', 'data-dd-step': '2', text: 'Step 2' });
+  const remarkPop = h.makeEl('div', { class: 'am-remark-pop', hidden: true });
+  const remarkChild = h.makeEl('button', { type: 'button', class: 'am-remark-kind', text: 'Question' });
+  remarkPop.append(remarkChild);
+  const root = h.makeEl('div', { class: 'am-dd', 'data-dd-explore': '', 'data-dd-steps': '' }, [nextBtn, nodeA, nodeB, step1, step2]);
+  h.body.append(root, remarkPop);
+  h.run(assets.DD_JS);
+
+  // Pin nodeA while steps are idle; Escape inside .am-dd must clear explore pin.
+  nodeA.dispatchEvent({ type: 'click' });
+  assert.equal(nodeA.getAttribute('aria-pressed'), 'true');
+  nodeA.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(nodeA.getAttribute('aria-pressed'), 'false', 'idle steps lets Escape clear explore pin');
+
+  // When both explore and steps are active, Escape clears steps first, then explore.
+  nodeA.dispatchEvent({ type: 'click' });
+  nextBtn.dispatchEvent({ type: 'click' });
+  assert.equal(step1.classList.contains('is-step-active'), true);
+  assert.equal(nodeA.getAttribute('aria-pressed'), 'true');
+  nodeA.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(step1.classList.contains('is-step-active'), false, 'first Escape resets active step');
+  assert.equal(nodeA.getAttribute('aria-pressed'), 'true', 'first Escape leaves explore pin intact');
+  nodeA.dispatchEvent({ type: 'keydown', key: 'Escape' });
+  assert.equal(nodeA.getAttribute('aria-pressed'), 'false', 'second Escape clears explore pin');
+
+  // Open .am-remark-pop blocks global Escape from clearing explore pin.
+  nodeA.dispatchEvent({ type: 'click' });
+  remarkPop.hidden = false;
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: remarkChild });
+  assert.equal(nodeA.getAttribute('aria-pressed'), 'true', 'visible .am-remark-pop preserves explore pin on Escape');
+  remarkPop.hidden = true;
+  h.doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: remarkChild });
+  assert.equal(nodeA.getAttribute('aria-pressed'), 'false', 'hidden .am-remark-pop no longer blocks Escape');
+
+  // Hover and focus previews are suppressed in Remark mode.
+  h.setRemark(true);
+  nodeA.dispatchEvent({ type: 'pointerenter', pointerType: 'mouse' });
+  assert.equal(nodeB.classList.contains('is-dimmed'), false, 'pointerenter does not preview in Remark mode');
+  nodeA.focus();
+  assert.equal(nodeB.classList.contains('is-dimmed'), false, 'focus does not preview in Remark mode');
+  h.setRemark(false);
+
+  // Tab-only diagram unhides [data-dd-ui] and isolates sibling panels across multiple tablists.
+  const th = createDdHarness();
+  const uiBar = th.makeEl('div', { class: 'am-dd-toolbar', 'data-dd-ui': '', hidden: true });
+  const g1a = th.makeEl('button', { type: 'button', 'data-dd-tab': 'g1a', 'aria-selected': 'true', text: 'G1A' });
+  const g1b = th.makeEl('button', { type: 'button', 'data-dd-tab': 'g1b', 'aria-selected': 'false', text: 'G1B' });
+  const g2a = th.makeEl('button', { type: 'button', 'data-dd-tab': 'g2a', 'aria-selected': 'true', text: 'G2A' });
+  const g2b = th.makeEl('button', { type: 'button', 'data-dd-tab': 'g2b', 'aria-selected': 'false', text: 'G2B' });
+  const list1 = th.makeEl('div', { class: 'am-dd-tabs', 'data-dd-tabs': '' }, [g1a, g1b]);
+  const list2 = th.makeEl('div', { class: 'am-dd-tabs', 'data-dd-tabs': '' }, [g2a, g2b]);
+  const p1a = th.makeEl('div', { 'data-dd-tab-panel': 'g1a', text: 'P1A' });
+  const p1b = th.makeEl('div', { 'data-dd-tab-panel': 'g1b', hidden: true, text: 'P1B' });
+  const p2a = th.makeEl('div', { 'data-dd-tab-panel': 'g2a', text: 'P2A' });
+  const p2b = th.makeEl('div', { 'data-dd-tab-panel': 'g2b', hidden: true, text: 'P2B' });
+  th.body.append(th.makeEl('div', { class: 'am-dd' }, [uiBar, list1, p1a, p1b, list2, p2a, p2b]));
+  th.run(assets.DD_JS);
+
+  assert.equal(uiBar.hidden, false, 'tab-only diagram unhides [data-dd-ui]');
+  assert.equal(p1a.hidden, false);
+  assert.equal(p1b.hidden, true);
+  assert.equal(p2a.hidden, false, 'second tablist panel stays visible after first tablist initializes');
+  assert.equal(p2b.hidden, true);
+  g1b.dispatchEvent({ type: 'click' });
+  assert.equal(p1a.hidden, true);
+  assert.equal(p1b.hidden, false);
+  assert.equal(p2a.hidden, false, 'clicking first tablist does not hide second tablist active panel');
+  assert.equal(p2b.hidden, true);
+});
+
 function extractQuoteConst(src, name) {
   const m = src.match(new RegExp(`const ${name} = '([^']+)';`));
   assert.ok(m, `expected ${name} constant`);
@@ -1255,6 +1394,37 @@ test('diagram select & ask: remark.js BLOCK and LIVE target nodes/details/cards 
   assert.equal(blockAt(toolbar), null, 'clicking toolbar returns null');
   assert.equal(blockAt(filterLabel), null, 'clicking filter label inside toolbar returns null');
   assert.equal(blockAt(filterText), null, 'clicking filter text inside toolbar returns null');
+
+  const pickStart = remarkSrc.indexOf('const pickKey =');
+  const pickEnd = remarkSrc.indexOf('const focusable =', pickStart);
+  assert.ok(pickStart > 0 && pickEnd > pickStart, 'found pickKey in remark.js');
+  const opened = [];
+  const pickKey = runInNewContext(`${remarkSrc.slice(pickStart, pickEnd)}\npickKey;`, {
+    blockAt,
+    open: (el) => opened.push(el),
+  });
+  const makeEv = (target, key) => ({
+    key,
+    target,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    prevented: false,
+    preventDefault() { this.prevented = true; },
+  });
+  const enterNode = makeEv(node, 'Enter');
+  const spaceNode = makeEv(node, ' ');
+  const enterChild = makeEv(nodeTitle, 'Enter');
+  const enterToolbar = makeEv(toolbar, 'Enter');
+  pickKey(enterNode);
+  pickKey(spaceNode);
+  pickKey(enterChild);
+  pickKey(enterToolbar);
+  assert.equal(enterNode.prevented, true);
+  assert.equal(spaceNode.prevented, true);
+  assert.equal(enterChild.prevented, false);
+  assert.equal(enterToolbar.prevented, false);
+  assert.deepEqual(opened, [node, node], 'Enter/Space pick [data-dd-node] even without data-am-pick');
 });
 
 test('diagram docs: SKILL.md, references/diagram-design.md, references/codebase.md, and Antigravity rules prioritize embedded diagram-design HTML', () => {
@@ -1280,6 +1450,7 @@ test('diagram docs: SKILL.md, references/diagram-design.md, references/codebase.
   assert.match(skill, /static SVG/i);
   assert.match(skill, /standalone HTML/i);
   assert.match(skill, /ask`?\s+cards|:::diagram.*ask|ask.*:::diagram/is);
+  assert.match(skill, /except `steps`[^)]*`diagram`\/`diagram-design`[^)]*`html`\/`svg`/);
 
   // references/diagram-design.md documents workflow, .am-dd-*/data-dd-* grammar, and explicit overrides of vendored GUIDE.md.
   assert.match(ref, /\$\{CLAUDE_SKILL_DIR\}\/vendor\/diagram-design\/GUIDE\.md/);

@@ -502,7 +502,24 @@
   border-color: var(--accent);
   background: var(--accent-bg);
 }
-.am-dd .am-dd-wires .is-active { stroke: var(--accent); stroke-width: 2; }
+.am-dd .am-dd-wires .is-active { --edge-color: var(--accent); }
+.am-dd .am-dd-wires :is(.is-active, .is-active :is(path, line, polyline)) {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.am-dd .am-dd-wires :is(.is-active polygon, polygon.is-active, marker.is-active polygon) {
+  fill: var(--accent);
+}
+
+/* Keep Remark highlights visible over diagram-design surfaces emitted after base.css. */
+.am-dd.am-mark,
+.am-dd .am-mark,
+.am-dd .am-dd-node--accent.am-mark {
+  border-inline-start: 3px solid var(--mark);
+  padding-inline-start: 10px;
+  background: var(--mark-bg);
+  border-radius: 1px;
+}
 
 @media (prefers-reduced-motion: reduce) {
   .am-dd-node,
