@@ -469,7 +469,6 @@ lang: en
     document.querySelector('.am-btn--remark').click();
     apiNode.click();
 
-    await new Promise((r) => setTimeout(r, 200));
     const probe = (borderVar, bgVar) => {
       const d = document.createElement('div');
       d.style.borderLeft = \`3px solid var(\${borderVar})\`;
@@ -482,6 +481,10 @@ lang: en
     };
     const ok = probe('--ok', '--ok-bg');
     const warn = probe('--warn', '--warn-bg');
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 30));
+      if (getComputedStyle(apiNode).borderLeftColor === ok.border && getComputedStyle(apiDetail).borderLeftColor === warn.border) break;
+    }
     const nodeCs = getComputedStyle(apiNode);
     const detailCs = getComputedStyle(apiDetail);
     const tblCs = getComputedStyle(tbl);
