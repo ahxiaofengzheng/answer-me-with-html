@@ -13,7 +13,9 @@ import { baseLanguage, voiceHints } from '../language.js';
 import { estimateSeconds, normalizeNarration, normalizeNarrationText } from './script.js';
 
 export const SAMPLE_RATE = 22050;
-const ELEVEN_DEFAULT_VOICE = 'bIHbv24MWmeRgasZH58o'; // Will: a premade voice, so it works on the free plan; ElevenLabs lists zh as verified
+const ELEVEN_DEFAULT_VOICE = '7QN34D2r3hCNwbOYIeK0'; // Warren: ElevenLabs' replacement for Will, which expires on 2026-12-31; a library voice, so the API may refuse it on the free plan
+// The same statuses also mean no credits (402) or an unknown model (404), so the error code decides.
+const VOICE_REFUSED = /paid_plan_required|voice_not_found|voice_access_denied/;
 const ELEVEN_DEFAULT_MODEL = 'eleven_v4_turbo';
 const ELEVEN_TIMEOUT_MS = 60000;
 const LOCAL_TIMEOUT_MS = 300000;
@@ -23,9 +25,11 @@ const LOCAL_ATTEMPTS = 3;
 const SILENCE = 300; // amplitude below this counts as silence
 
 export class TtsError extends Error {
-  constructor(message) {
+  constructor(message, { defaultVoiceRefused, onlySilence } = {}) {
     super(message);
     this.name = 'TtsError';
+    this.defaultVoiceRefused = defaultVoiceRefused;
+    this.onlySilence = onlySilence;
   }
 }
 
@@ -72,7 +76,11 @@ function elevenLabs(env) {
       } catch (e) {
         throw new TtsError(`Cannot connect to ElevenLabs: ${e.name === 'TimeoutError' ? `no response within ${ELEVEN_TIMEOUT_MS / 1000} seconds` : e.message}`);
       }
-      if (!res.ok) throw new TtsError(`ElevenLabs returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      if (!res.ok) {
+        const body = await res.text();
+        const refusal = env.ELEVENLABS_VOICE_ID ? null : body.match(VOICE_REFUSED);
+        throw new TtsError(`ElevenLabs returned ${res.status}: ${body.slice(0, 200)}`, { defaultVoiceRefused: refusal ? `${res.status} ${refusal[0]}` : undefined });
+      }
       const buf = Buffer.from(await res.arrayBuffer());
       return new Int16Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 2)).slice();
     },
@@ -582,6 +590,8 @@ export async function synthAll(texts, provider, { cacheDir: wanted, languageOf }
   const cacheDir = wanted && usableCache(wanted);
   const results = new Array(texts.length);
   let next = 0;
+  let read = 0;
+  const silent = [];
   const worker = async () => {
     while (next < texts.length) {
       const i = next++;
@@ -599,15 +609,22 @@ export async function synthAll(texts, provider, { cacheDir: wanted, languageOf }
       const key = `${provider.id}${voice ? `:${voice}` : ''}${language ? `\n${language}` : ''}\n${texts[i]}`;
       const file = cacheDir && join(cacheDir, `${createHash('sha1').update(key).digest('hex')}.pcm`);
       const cached = file && readCache(file);
-      if (cached) {
+      if (cached && !isSilent(cached)) {
         results[i] = cached;
         continue;
       }
       results[i] = trimSilence(await provider.synth(texts[i], { language, voice }));
-      if (file) writeCache(file, results[i]);
+      read++;
+      if (isSilent(results[i])) silent.push({ language, voice });
+      else if (file) writeCache(file, results[i]);
     }
   };
   await Promise.all(Array.from({ length: Math.min(provider.concurrency ?? 2, texts.length) }, worker));
+  // macOS say in a sandbox exits 0 and writes a WAV without samples. A silent line alone proves nothing: an English voice reads a
+  // Chinese line as silence. Every voice reads digits aloud.
+  if (provider.voice === 'system' && read && silent.length === read && isSilent(await provider.synth('1 2 3', silent[0]))) {
+    throw new TtsError(`The system voice (${provider.name}) wrote only silence, which happens inside a sandbox; run am again outside it`, { onlySilence: true });
+  }
   return results;
 }
 
@@ -652,6 +669,8 @@ function writeCache(file, samples) {
     }
   }
 }
+
+const isSilent = (samples) => !samples.some((x) => Math.abs(x) >= SILENCE);
 
 // Trim leading/trailing silence so the visual pacing depends only on real speech.
 export function trimSilence(samples, threshold = SILENCE) {

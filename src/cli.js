@@ -230,6 +230,9 @@ Client -> Server: ACK
   the line's language (a Taiwan voice for Traditional Chinese), Linux takes the espeak-ng voice for it.
   A line whose language has no installed voice keeps its caption without narration, and the run says which language that was.
   Set the ElevenLabs voice with ELEVENLABS_VOICE_ID and the model with ELEVENLABS_MODEL_ID (default eleven_v4_turbo).
+  With auto, when ElevenLabs refuses its default voice, the system voice reads the whole video and a ! line says so.
+  When the system voice writes only silence, as in a sandbox, the video has captions only and a ! line says so; --voice system stops instead.
+  In both cases am patch of a video with sound stops rather than drop the sound.
   local calls a local OpenAI-compatible speech service (POST /v1/audio/speech, returns 16-bit PCM WAV):
   AM_TTS_URL (required, service base URL), AM_TTS_MODEL, AM_TTS_VOICE (required when the service has no default),
   AM_TTS_API_KEY is sent as a Bearer token when set; AM_TTS_EXTRA holds model-specific parameters (a JSON object); AM_TTS_MODEL / AM_TTS_VOICE override the same fields in it,
@@ -483,7 +486,7 @@ async function cmdRender(src, opts, ctx, baseDir, from) {
   // A page with STE, code, ref or math warnings is likely to be rendered again, so it opens only when --open asks for it.
   const held = !opts.open && hasRetryWarnings(result) && shouldOpen(opts, ctx.env, config.values);
   if (held) print(`  Not opened because of the warnings; to render again, add --replace ${written}`);
-  return finish(written, held ? { ...opts, 'no-open': true } : opts, config, ctx);
+  return finish(written, held ? { ...opts, 'no-open': true } : opts, config, ctx, result);
 }
 
 // The new-version button for the page, from the version the background check last saw (src/update.js).
@@ -734,7 +737,7 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
       }
       if (opts['audio-map'] === undefined && !validVoice(voice, fail)) return 2;
       // Video pages also keep the original page's theme, mode and STE strictness (e.g. 3b1b / --style off); this command's arguments win.
-      result = await buildVideo(patched, voice, { ...opts, theme: overrides.theme, mode: overrides.mode, style: overrides.style, previousLanguage: page.lang }, config, ctx);
+      result = await buildVideo(patched, voice, { ...opts, theme: overrides.theme, mode: overrides.mode, style: overrides.style, previousLanguage: page.lang, voiced: page.voiced }, config, ctx);
     } else {
       result = renderDoc(patched, overrides, { theme, mode, style }, { themes: ctx.themes, previousLanguage: page.lang, baseDir: cwd, codeDir: patchCodeDir, knownImages: readEmbeddedImages(html), knownCode: readEmbeddedCode(html), update: updateFor(config, ctx), closeAfter: config.values.close_after_reply, commentsOpen: config.values.comments_open, colophon: config.values.colophon, scale: page.scale, resize: page.resize });
     }
@@ -746,7 +749,7 @@ async function cmdPatch(htmlArg, fromArg, opts, ctx) {
     return reportError(e, fail);
   }
   if (!emit(result, file, ctx, { note: video ? ' (an MP4 or WebM with the same name is not updated; run am video --mp4 or --webm again if you need it)' : '', inPlace: true, pages: fileWs ? fileWs.workspacePagesRoot : pages })) return 1;
-  return finish(file, opts, config, ctx);
+  return finish(file, opts, config, ctx, result);
 }
 
 async function cmdExport(arg, opts, ctx) {
@@ -814,7 +817,7 @@ async function cmdVideo(src, opts, ctx, from) {
   for (const format of ['mp4', 'webm']) {
     if (opts[format] && !(await exportVideo(written, result.wav, format, ctx))) return 1;
   }
-  return finish(written, opts, config, ctx);
+  return finish(written, opts, config, ctx, result);
 }
 
 function validVoice(voice, fail) {
@@ -840,16 +843,37 @@ async function buildVideo(src, voice, opts, config, { fail, env, io, themes }) {
   const provider = opts['audio-map'] !== undefined
     ? audioMapProvider(resolve(io.cwd ?? process.cwd(), opts['audio-map']))
     : io.ttsProvider !== undefined ? io.ttsProvider : pickProvider(voice, env);
-  const result = await renderVideo(src, {
-    provider,
-    cacheDir: provider ? narrationCache(amHome(env)) : undefined,
-    defaults: { style: config.values.style, theme: config.values.theme, mode: config.values.mode },
-    overrides: { style: opts.style, theme: opts.theme, mode: opts.mode },
-    previousLanguage: opts.previousLanguage,
-    onProgress: (msg) => fail(`  ${msg}`),
-    themes,
-  });
-  return { ...result, voiceName: voiceSummary(provider, result.captionsOnly) };
+  const render = async (chosen) => {
+    const result = await renderVideo(src, {
+      provider: chosen,
+      cacheDir: chosen ? narrationCache(amHome(env)) : undefined,
+      defaults: { style: config.values.style, theme: config.values.theme, mode: config.values.mode },
+      overrides: { style: opts.style, theme: opts.theme, mode: opts.mode },
+      previousLanguage: opts.previousLanguage,
+      onProgress: (msg) => fail(`  ${msg}`),
+      themes,
+    });
+    return { ...result, voiceName: voiceSummary(chosen, result.captionsOnly) };
+  };
+  const renderVoiced = async (chosen) => {
+    try {
+      return await render(chosen);
+    } catch (e) {
+      if (!e.onlySilence || voice !== 'auto' || opts.voiced) throw e;
+      fail(`! The system voice (${chosen.name}) wrote only silence, so the video has captions only. This happens inside a sandbox: run am video again outside it to add narration.`);
+      return render(null);
+    }
+  };
+  try {
+    return await renderVoiced(provider);
+  } catch (e) {
+    if (!e.defaultVoiceRefused || (opts.voice ?? config.values.voice) === 'elevenlabs') throw e;
+    const fallback = pickProvider('auto', { ...env, ELEVENLABS_API_KEY: undefined });
+    if (!fallback && opts.voiced) throw e;
+    const used = fallback ? `the system voice (${fallback.name}) reads the whole video` : 'the video has captions only (no system voice found)';
+    fail(`! ElevenLabs refused its default voice (${e.defaultVoiceRefused}), so ${used}. To use ElevenLabs, set ELEVENLABS_VOICE_ID to a voice your plan allows, then run am video again.`);
+    return renderVoiced(fallback);
+  }
 }
 
 // The narration cache lives in the data directory. A data directory the session may not write to gives no cache: the video is
@@ -911,7 +935,9 @@ function emit(result, file, ctx, { note = '', fallback, inPlace, pages, modeFrom
 }
 
 // Wrap-up after a successful render: print maintenance notices, open the browser per config. io.open can inject the opener.
-function finish(file, opts, config, ctx) {
+function finish(file, opts, config, ctx, result) {
+  if (config.values.mirror_asks === false && result?.stats?.components?.ask > 0)
+    ctx.print('! Ask mirroring is off: do not put the page\'s asks into the host\'s question tool; the page\'s Reply button is the only answer channel.');
   printHints(config, ctx);
   if (shouldOpen(opts, ctx.env, config.values)) (ctx.io.open ?? openFile)(file);
   return 0;
